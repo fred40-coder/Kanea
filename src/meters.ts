@@ -1,5 +1,5 @@
 import express, { type Response } from 'express';
-import { repo, type DbMeter } from './db/repository.ts';
+import { store, type AppMeter } from './db/store.ts';
 import type { AuthRequest } from './middleware/auth.ts';
 import { elecCostFromUnits, elecUnitsFromAmount, waterBill, waterBreakdown } from './tariff.ts';
 
@@ -16,7 +16,7 @@ const nonNeg = (v: unknown) => {
 };
 const round = (n: number, d = 2) => +Number(n).toFixed(d);
 
-export const currentBalance = (m: DbMeter) =>
+export const currentBalance = (m: AppMeter) =>
   Math.max(0, m.balance - m.dailyUse * ((Date.now() - m.balanceAt.getTime()) / DAY));
 
 const status = (days: number) => (days > 7 ? 'green' : days > 2 ? 'amber' : 'red');
@@ -32,7 +32,7 @@ function safeDate(input: unknown): Date {
   return Number.isNaN(d.getTime()) ? new Date() : d;
 }
 
-export async function viewMeter(m: DbMeter) {
+export async function viewMeter(m: AppMeter) {
   const base = { id: m.id, type: m.type, name: m.name, meter_no: m.meterNo };
   if (m.type === 'electricity') {
     const bal = currentBalance(m);
@@ -80,7 +80,7 @@ export async function viewMeter(m: DbMeter) {
 
 metersRouter.get('/', async (req: AuthRequest, res: Response) => {
   try {
-    const list = await repo.meters.listByUser(req.userId!);
+    const list = await store.meters.listByUser(req.userId!);
     const views = await Promise.all(list.map(viewMeter));
     res.json(views);
   } catch (err: unknown) {
@@ -97,7 +97,7 @@ metersRouter.post('/', async (req: AuthRequest, res: Response) => {
     const name = String(b.name || '').trim().slice(0, 60);
     if (!name) return res.status(400).json({ error: 'Give the meter a name' });
 
-    const count = await repo.meters.countByUser(req.userId!);
+    const count = await store.meters.countByUser(req.userId!);
     if (count >= 10) {
       return res.status(400).json({ error: 'You can add up to 10 meters' });
     }
@@ -129,7 +129,7 @@ metersRouter.post('/', async (req: AuthRequest, res: Response) => {
       dueDay = dd;
     }
 
-    const created = await repo.meters.create({
+    const created = await store.meters.create({
       userId: req.userId!,
       type: b.type,
       name,
@@ -142,7 +142,7 @@ metersRouter.post('/', async (req: AuthRequest, res: Response) => {
       dueDay,
     });
 
-    await repo.readings.create({
+    await store.readings.create({
       meterId: created.id,
       value: created.type === 'electricity' ? created.balance : created.usedThisMonth,
       note: 'Initial reading',
@@ -156,7 +156,9 @@ metersRouter.post('/', async (req: AuthRequest, res: Response) => {
 
 metersRouter.patch('/:id', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m) return res.status(404).json({ error: 'Meter not found' });
     const b = req.body || {};
     const nb = nonNeg(b.balance);
@@ -171,7 +173,7 @@ metersRouter.patch('/:id', async (req: AuthRequest, res: Response) => {
       dueDay = dd;
     }
 
-    const updated = await repo.meters.update(m.id, {
+    const updated = await store.meters.update(m.id, {
       name: String(b.name || '').trim().slice(0, 60) || m.name,
       meterNo: b.meter_no !== undefined ? (String(b.meter_no || '').trim().slice(0, 30) || null) : m.meterNo,
       balance: bal,
@@ -190,7 +192,9 @@ metersRouter.patch('/:id', async (req: AuthRequest, res: Response) => {
 
 metersRouter.delete('/:id', async (req: AuthRequest, res: Response) => {
   try {
-    const deleted = await repo.meters.deleteOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
+    const deleted = await store.meters.deleteOwned(id, req.userId!);
     deleted ? res.status(204).end() : res.status(404).json({ error: 'Meter not found' });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete meter' });
@@ -199,9 +203,11 @@ metersRouter.delete('/:id', async (req: AuthRequest, res: Response) => {
 
 metersRouter.get('/:id/readings', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m) return res.status(404).json({ error: 'Meter not found' });
-    res.json(await repo.readings.listByMeter(m.id, 30));
+    res.json(await store.readings.listByMeter(m.id, 30));
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load readings' });
   }
@@ -209,7 +215,9 @@ metersRouter.get('/:id/readings', async (req: AuthRequest, res: Response) => {
 
 metersRouter.post('/:id/readings', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m) return res.status(404).json({ error: 'Meter not found' });
     const b = req.body || {};
     const val = nonNeg(b.value);
@@ -219,7 +227,7 @@ metersRouter.post('/:id/readings', async (req: AuthRequest, res: Response) => {
 
     let observedDaily: number | null = null;
     if (m.type === 'electricity') {
-      const prevReadings = await repo.readings.listByMeter(m.id, 1);
+      const prevReadings = await store.readings.listByMeter(m.id, 1);
       const prev = prevReadings[0];
       if (prev && prev.value > val) {
         const elapsedDays = (Date.now() - Date.parse(prev.created_at)) / DAY;
@@ -229,7 +237,7 @@ metersRouter.post('/:id/readings', async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const reading = await repo.readings.create({
+    const reading = await store.readings.create({
       meterId: m.id,
       value: round(val, 2),
       note: b.note ? String(b.note).trim() : null,
@@ -244,7 +252,7 @@ metersRouter.post('/:id/readings', async (req: AuthRequest, res: Response) => {
           }
         : { usedThisMonth: round(val, 2) };
 
-    const updated = await repo.meters.update(m.id, patch);
+    const updated = await store.meters.update(m.id, patch);
     res.status(201).json({ reading, observed_daily_use: observedDaily, meter: await viewMeter(updated!) });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save reading' });
@@ -253,9 +261,11 @@ metersRouter.post('/:id/readings', async (req: AuthRequest, res: Response) => {
 
 metersRouter.get('/:id/purchases', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m) return res.status(404).json({ error: 'Meter not found' });
-    res.json(await repo.purchases.listByMeter(m.id, 100));
+    res.json(await store.purchases.listByMeter(m.id, 100));
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load purchases' });
   }
@@ -263,7 +273,9 @@ metersRouter.get('/:id/purchases', async (req: AuthRequest, res: Response) => {
 
 metersRouter.post('/:id/purchases', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Electricity meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m || m.type !== 'electricity') return res.status(404).json({ error: 'Electricity meter not found' });
     if (!(await elecUnitsFromAmount(1, req.userId!))) {
       return res.status(400).json({ error: 'Configure an electricity tariff rate first' });
@@ -277,11 +289,11 @@ metersRouter.post('/:id/purchases', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'Enter a valid unit amount (up to 10,000 kWh)' });
     }
 
-    const updated = await repo.meters.update(m.id, {
+    const updated = await store.meters.update(m.id, {
       balance: currentBalance(m) + units,
       balanceAt: new Date(),
     });
-    const purchase = await repo.purchases.create({
+    const purchase = await store.purchases.create({
       meterId: m.id,
       amountGhs: round(amount),
       units: round(units),
@@ -302,21 +314,23 @@ metersRouter.post('/:id/purchases', async (req: AuthRequest, res: Response) => {
 
 metersRouter.post('/:id/pay-bill', async (req: AuthRequest, res: Response) => {
   try {
-    const m = await repo.meters.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Water meter not found' });
+    const m = await store.meters.findOwned(id, req.userId!);
     if (!m || m.type !== 'water') return res.status(404).json({ error: 'Water meter not found' });
     const customAmount = pos(req.body && req.body.amount_ghs);
     const amount = customAmount || (await waterBill(Math.max(m.usedThisMonth, m.monthlyUse), req.userId!));
     if (!(amount > 0)) return res.status(400).json({ error: 'Enter the payment amount in GH₵' });
 
-    const purchase = await repo.purchases.create({
+    const purchase = await store.purchases.create({
       meterId: m.id,
       amountGhs: round(amount),
       units: round(m.usedThisMonth, 2),
       note: req.body && req.body.note ? String(req.body.note).trim() : 'GWCL Bill Payment',
       createdAt: new Date(),
     });
-    const updated = await repo.meters.update(m.id, { usedThisMonth: 0 });
-    await repo.readings.create({ meterId: m.id, value: 0, note: 'New billing cycle after payment' });
+    const updated = await store.meters.update(m.id, { usedThisMonth: 0 });
+    await store.readings.create({ meterId: m.id, value: 0, note: 'New billing cycle after payment' });
 
     res.json({ purchase, meter: await viewMeter(updated!) });
   } catch (err: unknown) {

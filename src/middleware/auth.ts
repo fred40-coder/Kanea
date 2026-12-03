@@ -1,18 +1,13 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import {
-  createGuestUser,
-  findUserById,
-  getOrCreateUser,
-  transferGuestWorkspace,
-  type DbUser,
-} from '../db/users.ts';
+import { store, type AppUser, type UserId } from '../db/store.ts';
 
 export const phoneRe = /^\+?[0-9]{9,15}$/;
+export const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const normPhone = (p: unknown) => String(p || '').replace(/[\s-]/g, '');
 
-export function publicUser(u: DbUser) {
+export function publicUser(u: AppUser) {
   return {
     id: u.id,
     uid: u.uid,
@@ -20,111 +15,152 @@ export function publicUser(u: DbUser) {
     name: u.name,
     phone: u.phone,
     is_guest: Boolean(u.isGuest),
+    has_password: Boolean(u.hasPassword),
   };
 }
 
 export interface AuthRequest extends Request {
-  userId?: number;
-  user?: DbUser;
+  userId?: UserId;
+  user?: AppUser;
 }
 
 const GUEST_COOKIE = 'kanea_guest_sid';
+const USER_COOKIE = 'kanea_user_sid';
 
-function signGuest(id: number) {
-  return jwt.sign({ id, typ: 'guest' }, process.env.JWT_SECRET as string, { expiresIn: '30d' });
+function signSessionJwt(id: UserId, typ: 'user' | 'guest'): string {
+  return jwt.sign({ id, typ }, process.env.JWT_SECRET as string, { expiresIn: '30d' });
 }
 
-function parseGuestCookie(req: Request): string | null {
-  const raw = req.headers.cookie || '';
-  for (const part of raw.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const k = part.slice(0, idx).trim();
-    if (k === GUEST_COOKIE) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
-    }
-  }
-  return null;
-}
-
-function setGuestCookie(req: Request, res: Response, token: string) {
-  const isHttps = req.secure || String(req.get('x-forwarded-proto') || '').includes('https');
-  const attrs = [`${GUEST_COOKIE}=${encodeURIComponent(token)}`, 'Path=/', 'Max-Age=2592000', 'HttpOnly'];
-  if (isHttps) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', attrs.join('; '));
-}
-
-function clearGuestCookie(req: Request, res: Response) {
-  const isHttps = req.secure || String(req.get('x-forwarded-proto') || '').includes('https');
-  const attrs = [`${GUEST_COOKIE}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
-  if (isHttps) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', attrs.join('; '));
-}
-
-function verifyGuestJwt(token: string): number | null {
+function verifySessionJwt(
+  token: string,
+  expectedTyp?: 'user' | 'guest'
+): { id: UserId; typ: 'user' | 'guest' } | null {
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET as string) as { id?: number; typ?: string };
-    if (payload.typ !== 'guest' || typeof payload.id !== 'number') return null;
-    return payload.id;
+    const payload = jwt.verify(token, process.env.JWT_SECRET as string) as {
+      id?: UserId;
+      typ?: string;
+    };
+    if (payload.typ !== 'user' && payload.typ !== 'guest') return null;
+    if (expectedTyp && payload.typ !== expectedTyp) return null;
+    if (typeof payload.id !== 'number' && (typeof payload.id !== 'string' || !payload.id)) {
+      return null;
+    }
+    return { id: payload.id, typ: payload.typ };
   } catch {
     return null;
   }
 }
 
-async function resolveUserFromRequest(req: Request): Promise<{ user: DbUser | null; viaCookie: boolean }> {
+function parseCookie(req: Request, name: string): string | null {
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function appendCookie(req: Request, res: Response, name: string, value: string, maxAgeSeconds: number) {
+  const isHttps = req.secure || String(req.get('x-forwarded-proto') || '').includes('https');
+  const attrs = [`${name}=${encodeURIComponent(value)}`, 'Path=/', `Max-Age=${maxAgeSeconds}`, 'HttpOnly'];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function setSessionCookie(req: Request, res: Response, name: string, token: string) {
+  appendCookie(req, res, name, token, 2592000);
+}
+
+function clearSessionCookie(req: Request, res: Response, name: string) {
+  appendCookie(req, res, name, '', 0);
+}
+
+async function resolveBearerToken(token: string): Promise<AppUser | null> {
+  if (store.isSupabase()) {
+    const sbUser = await store.users.verifySupabaseToken(token);
+    if (sbUser) return sbUser;
+  }
+
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    return await store.users.getOrCreateByFirebase(
+      decoded.uid,
+      decoded.email || null,
+      decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'Kanea Household')
+    );
+  } catch {
+    const parsed = verifySessionJwt(token);
+    if (!parsed) return null;
+    const u = await store.users.findById(parsed.id);
+    if (!u) return null;
+    if (parsed.typ === 'guest' && !u.isGuest) return null;
+    if (parsed.typ === 'user' && u.isGuest) return null;
+    return u;
+  }
+}
+
+async function resolveUserFromRequest(
+  req: Request
+): Promise<{ user: AppUser | null; viaCookie: boolean; token?: string }> {
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
     if (!token) return { user: null, viaCookie: false };
+    const user = await resolveBearerToken(token);
+    return { user, viaCookie: false, token: user ? token : undefined };
+  }
 
-    // Try Firebase ID token first
-    try {
-      const decoded = await adminAuth.verifyIdToken(token);
-      const user = await getOrCreateUser(
-        decoded.uid,
-        decoded.email || null,
-        decoded.name || (decoded.email ? decoded.email.split('@')[0] : 'Kanea Household')
-      );
-      return { user, viaCookie: false };
-    } catch {
-      // Fallback: check if it is a server-signed guest JWT
-      const guestId = verifyGuestJwt(token);
-      if (guestId != null) {
-        const u = await findUserById(guestId);
-        if (u && u.isGuest) return { user: u, viaCookie: false };
+  const userCookie = parseCookie(req, USER_COOKIE);
+  if (userCookie) {
+    if (store.isSupabase()) {
+      const sbUser = await store.users.verifySupabaseToken(userCookie);
+      if (sbUser && !sbUser.isGuest) {
+        return { user: sbUser, viaCookie: true, token: userCookie };
       }
-      return { user: null, viaCookie: false };
+    }
+    const parsedUser = verifySessionJwt(userCookie, 'user');
+    if (parsedUser) {
+      const u = await store.users.findById(parsedUser.id);
+      if (u && !u.isGuest) {
+        return { user: u, viaCookie: true, token: userCookie };
+      }
     }
   }
 
-  const cookieToken = parseGuestCookie(req);
-  if (cookieToken) {
-    const guestId = verifyGuestJwt(cookieToken);
-    if (guestId != null) {
-      const u = await findUserById(guestId);
-      if (u && u.isGuest) return { user: u, viaCookie: true };
+  const guestCookie = parseCookie(req, GUEST_COOKIE);
+  if (guestCookie) {
+    const parsedGuest = verifySessionJwt(guestCookie, 'guest');
+    if (parsedGuest) {
+      const u = await store.users.findById(parsedGuest.id);
+      if (u && u.isGuest) {
+        return { user: u, viaCookie: true, token: guestCookie };
+      }
     }
   }
 
   return { user: null, viaCookie: false };
 }
 
-export async function optionalUserId(req: Request): Promise<number | null> {
+export async function optionalUserId(req: Request): Promise<UserId | null> {
   const { user } = await resolveUserFromRequest(req);
   return user ? user.id : null;
 }
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization || '';
-  const hasCookie = Boolean(parseGuestCookie(req));
+  const hasCookie = Boolean(parseCookie(req, USER_COOKIE) || parseCookie(req, GUEST_COOKIE));
 
   if (!authHeader.startsWith('Bearer ') && !hasCookie) {
     return res.status(401).json({ error: 'Please sign in' });
@@ -162,28 +198,122 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
   }
 }
 
+async function tryClaimGuestFromRequest(req: Request, targetUserId: UserId): Promise<boolean> {
+  const candidateToken =
+    (req.body && typeof req.body.guest_token === 'string' && req.body.guest_token) ||
+    parseCookie(req, GUEST_COOKIE);
+  if (!candidateToken) return false;
+
+  const parsedGuest = verifySessionJwt(candidateToken, 'guest');
+  if (!parsedGuest) return false;
+
+  const guestUser = await store.users.findById(parsedGuest.id);
+  if (!guestUser || !guestUser.isGuest || guestUser.id === targetUserId) return false;
+
+  await store.users.transferGuestWorkspace(guestUser.id, targetUserId);
+  return true;
+}
+
 export const authRouter = express.Router();
 
 authRouter.get('/session', async (req: Request, res: Response) => {
   try {
-    const { user } = await resolveUserFromRequest(req);
+    const { user, token } = await resolveUserFromRequest(req);
     if (!user) return res.status(401).json({ error: 'No active session' });
-    const guestToken = user.isGuest ? signGuest(user.id) : undefined;
-    if (user.isGuest && guestToken) {
-      setGuestCookie(req, res, guestToken);
+
+    const sessionToken = token || (user.isGuest ? signSessionJwt(user.id, 'guest') : signSessionJwt(user.id, 'user'));
+    if (user.isGuest) {
+      setSessionCookie(req, res, GUEST_COOKIE, sessionToken);
+    } else {
+      setSessionCookie(req, res, USER_COOKIE, sessionToken);
     }
-    res.json({ user: publicUser(user), ...(guestToken ? { token: guestToken } : {}) });
+
+    res.json({ user: publicUser(user), token: sessionToken });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Session lookup failed';
     res.status(500).json({ error: message });
   }
 });
 
+authRouter.post('/register', async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const name = String(b.name || '').trim().slice(0, 80);
+    const email = String(b.email || '').trim().toLowerCase();
+    const password = typeof b.password === 'string' ? b.password : '';
+    const rawPhone = String(b.phone || '').trim();
+
+    if (!name) return res.status(400).json({ error: 'Enter your name or household name' });
+    if (!emailRe.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+
+    let phone: string | null = null;
+    if (rawPhone) {
+      const normalized = normPhone(rawPhone);
+      if (!phoneRe.test(normalized)) {
+        return res.status(400).json({ error: 'Enter a valid phone number' });
+      }
+      phone = normalized;
+    }
+
+    const result = await store.users.registerWithEmail({ name, email, phone, password });
+
+    if (b.keep_guest_data !== false) {
+      await tryClaimGuestFromRequest(req, result.user.id).catch((err) => {
+        console.warn('Guest transfer skipped during registration:', err);
+      });
+    }
+
+    const token = result.supabaseToken || signSessionJwt(result.user.id, 'user');
+    setSessionCookie(req, res, USER_COOKIE, token);
+    clearSessionCookie(req, res, GUEST_COOKIE);
+
+    res.status(201).json({ token, user: publicUser(result.user) });
+  } catch (error: unknown) {
+    const statusCode = (error as { statusCode?: number }).statusCode || 500;
+    const message = error instanceof Error ? error.message : 'Could not create account';
+    res.status(statusCode).json({ error: message });
+  }
+});
+
+authRouter.post('/login', async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const email = String(b.email || '').trim().toLowerCase();
+    const password = typeof b.password === 'string' ? b.password : '';
+
+    if (!emailRe.test(email) || !password) {
+      return res.status(400).json({ error: 'Enter your email and password' });
+    }
+
+    const result = await store.users.loginWithEmail({ email, password });
+
+    if (b.keep_guest_data === true) {
+      await tryClaimGuestFromRequest(req, result.user.id).catch((err) => {
+        console.warn('Guest transfer skipped during login:', err);
+      });
+    }
+
+    const token = result.supabaseToken || signSessionJwt(result.user.id, 'user');
+    setSessionCookie(req, res, USER_COOKIE, token);
+    clearSessionCookie(req, res, GUEST_COOKIE);
+
+    res.json({ token, user: publicUser(result.user) });
+  } catch (error: unknown) {
+    const statusCode = (error as { statusCode?: number }).statusCode || 500;
+    const message = error instanceof Error ? error.message : 'Could not sign in';
+    res.status(statusCode).json({ error: message });
+  }
+});
+
 authRouter.post('/guest', async (req: Request, res: Response) => {
   try {
-    const guest = await createGuestUser();
-    const token = signGuest(guest.id);
-    setGuestCookie(req, res, token);
+    const guest = await store.users.createGuestUser();
+    const token = signSessionJwt(guest.id, 'guest');
+    clearSessionCookie(req, res, USER_COOKIE);
+    setSessionCookie(req, res, GUEST_COOKIE, token);
     res.status(201).json({ token, user: publicUser(guest) });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Could not start guest session';
@@ -194,29 +324,14 @@ authRouter.post('/guest', async (req: Request, res: Response) => {
 authRouter.post('/claim-guest', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     if (!req.user || req.user.isGuest) {
-      return res.status(400).json({ error: 'Sign in with Google first to claim guest data' });
-    }
-    const candidateToken =
-      (req.body && typeof req.body.guest_token === 'string' && req.body.guest_token) ||
-      parseGuestCookie(req);
-
-    if (!candidateToken) {
-      return res.json({ transferred: false });
+      return res.status(400).json({ error: 'Sign in first to claim guest data' });
     }
 
-    const guestId = verifyGuestJwt(candidateToken);
-    if (guestId == null) {
-      return res.json({ transferred: false });
+    const transferred = await tryClaimGuestFromRequest(req, req.user.id);
+    if (transferred) {
+      clearSessionCookie(req, res, GUEST_COOKIE);
     }
-
-    const guestUser = await findUserById(guestId);
-    if (!guestUser || !guestUser.isGuest || guestUser.id === req.user.id) {
-      return res.json({ transferred: false });
-    }
-
-    await transferGuestWorkspace(guestUser.id, req.user.id);
-    clearGuestCookie(req, res);
-    res.json({ transferred: true });
+    res.json({ transferred });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Could not transfer guest workspace';
     res.status(500).json({ error: message });
@@ -224,6 +339,7 @@ authRouter.post('/claim-guest', requireAuth, async (req: AuthRequest, res: Respo
 });
 
 authRouter.post('/logout', (req: Request, res: Response) => {
-  clearGuestCookie(req, res);
+  clearSessionCookie(req, res, USER_COOKIE);
+  clearSessionCookie(req, res, GUEST_COOKIE);
   res.json({ ok: true });
 });

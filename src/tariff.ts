@@ -1,7 +1,7 @@
-import { repo, type TariffBandView } from './db/repository.ts';
+import { store, type TariffBandView, type UserId } from './db/store.ts';
 
-export const bands = (type: string, userId: number | null = null) =>
-  repo.tariffs.listByType(type, userId);
+export const bands = (type: string, userId: UserId | null = null) =>
+  store.tariffs.listByType(type, userId);
 
 function tieredCharge(units: number, list: TariffBandView[]): number {
   let total = 0;
@@ -14,7 +14,7 @@ function tieredCharge(units: number, list: TariffBandView[]): number {
   return total;
 }
 
-export async function elecUnitsFromAmount(amountGhs: number, userId: number | null = null): Promise<number> {
+export async function elecUnitsFromAmount(amountGhs: number, userId: UserId | null = null): Promise<number> {
   const list = await bands('electricity', userId);
   if (!list.length) return 0;
   let remainingCost = Number(amountGhs) || 0;
@@ -34,15 +34,15 @@ export async function elecUnitsFromAmount(amountGhs: number, userId: number | nu
   return totalUnits;
 }
 
-export async function elecCostFromUnits(units: number, userId: number | null = null): Promise<number> {
+export async function elecCostFromUnits(units: number, userId: UserId | null = null): Promise<number> {
   return tieredCharge(Number(units) || 0, await bands('electricity', userId));
 }
 
-export async function waterBill(m3: number, userId: number | null = null): Promise<number> {
+export async function waterBill(m3: number, userId: UserId | null = null): Promise<number> {
   return tieredCharge(Number(m3) || 0, await bands('water', userId));
 }
 
-export async function waterBreakdown(m3: number, userId: number | null = null) {
+export async function waterBreakdown(m3: number, userId: UserId | null = null) {
   const list = await bands('water', userId);
   return list.map((b) => {
     const hi = b.band_to == null ? Infinity : b.band_to;

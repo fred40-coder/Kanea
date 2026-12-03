@@ -8,11 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
   process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
-  console.warn('[Kanea] Guest session key initialized in memory');
+  console.warn('[Kanea] Session key initialized in memory');
 }
 
-import { repo } from './src/db/repository.ts';
-import { findUserByPhone, updateUserProfile } from './src/db/users.ts';
+import { store } from './src/db/store.ts';
 import {
   authRouter,
   normPhone,
@@ -121,13 +120,13 @@ app.put('/api/my-tariffs', requireAuth, async (req: AuthRequest, res: Response) 
     if (Array.isArray(electricity_bands)) {
       const err = validateBands(electricity_bands, 'kWh');
       if (err) return res.status(400).json({ error: err });
-      await repo.tariffs.replaceType('electricity', sanitizeBands(electricity_bands), req.userId!);
+      await store.tariffs.replaceType('electricity', sanitizeBands(electricity_bands), req.userId!);
     } else if (electricity_rate !== undefined) {
       const r = Number(electricity_rate);
       if (!Number.isFinite(r) || r <= 0 || r > 500) {
         return res.status(400).json({ error: 'Enter a valid electricity rate (GH₵/kWh)' });
       }
-      await repo.tariffs.replaceType(
+      await store.tariffs.replaceType(
         'electricity',
         [{ band_from: 0, band_to: null, rate_ghs: +r.toFixed(4), note: 'Custom household rate per kWh' }],
         req.userId!
@@ -137,7 +136,7 @@ app.put('/api/my-tariffs', requireAuth, async (req: AuthRequest, res: Response) 
     if (Array.isArray(water_bands)) {
       const err = validateBands(water_bands, 'm³');
       if (err) return res.status(400).json({ error: err });
-      await repo.tariffs.replaceType('water', sanitizeBands(water_bands), req.userId!);
+      await store.tariffs.replaceType('water', sanitizeBands(water_bands), req.userId!);
     }
 
     const [electricity, water] = await Promise.all([
@@ -157,7 +156,7 @@ app.put('/api/my-tariffs', requireAuth, async (req: AuthRequest, res: Response) 
 
 app.delete('/api/my-tariffs', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    await repo.tariffs.resetUserTariffs(req.userId!);
+    await store.tariffs.resetUserTariffs(req.userId!);
     const [electricity, water] = await Promise.all([
       bands('electricity', req.userId!),
       bands('water', req.userId!),
@@ -184,7 +183,7 @@ app.put('/api/tariffs', async (req: Request, res: Response) => {
     }
     const err = validateBands(list, type === 'electricity' ? 'kWh' : 'm³');
     if (err) return res.status(400).json({ error: err });
-    await repo.tariffs.replaceType(type, sanitizeBands(list), null);
+    await store.tariffs.replaceType(type, sanitizeBands(list), null);
     res.json({ ok: true });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update global tariffs' });
@@ -209,17 +208,39 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res: Response) => {
       } else {
         const ph = normPhone(raw);
         if (!phoneRe.test(ph)) return res.status(400).json({ error: 'Enter a valid phone number' });
-        const existing = await findUserByPhone(ph);
+        const existing = await store.users.findByPhone(ph);
         if (existing && existing.id !== req.userId) {
           return res.status(409).json({ error: 'That phone number is already registered' });
         }
         patch.phone = ph;
       }
     }
-    const updated = await updateUserProfile(req.userId!, patch);
+    const updated = await store.users.updateProfile(req.userId!, patch);
     res.json(publicUser(updated!));
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update profile' });
+  }
+});
+
+app.patch('/api/me/password', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (req.user!.isGuest) {
+      return res.status(400).json({ error: 'Create an account first before setting a password' });
+    }
+    const b = req.body || {};
+    const currentPassword = typeof b.current_password === 'string' ? b.current_password : '';
+    const newPassword = typeof b.new_password === 'string' ? b.new_password : '';
+    if (!currentPassword) {
+      return res.status(400).json({ error: 'Enter your current password' });
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters' });
+    }
+    await store.users.updatePassword(req.userId!, currentPassword, newPassword);
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    const statusCode = (err as { statusCode?: number }).statusCode || 500;
+    res.status(statusCode).json({ error: err instanceof Error ? err.message : 'Failed to change password' });
   }
 });
 
@@ -227,7 +248,7 @@ app.use('/api/meters', requireAuth, metersRouter);
 
 app.get('/api/purchases', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    let list = await repo.purchases.listByUser(req.userId!);
+    let list = await store.purchases.listByUser(req.userId!);
     const { type, meter_id, q } = req.query;
     if (type === 'electricity' || type === 'water') {
       list = list.filter((p) => p.meter_type === type);
@@ -253,7 +274,9 @@ app.get('/api/purchases', requireAuth, async (req: AuthRequest, res: Response) =
 
 app.patch('/api/purchases/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const existing = await repo.purchases.findOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Purchase not found' });
+    const existing = await store.purchases.findOwned(id, req.userId!);
     if (!existing) return res.status(404).json({ error: 'Purchase not found' });
 
     const b = req.body || {};
@@ -282,17 +305,17 @@ app.patch('/api/purchases/:id', requireAuth, async (req: AuthRequest, res: Respo
       patch.createdAt = d;
     }
 
-    const meter = await repo.meters.findOwned(existing.meterId, req.userId!);
+    const meter = await store.meters.findOwned(existing.meterId, req.userId!);
     if (meter && meter.type === 'electricity' && patch.units !== undefined && patch.units !== existing.units) {
       const delta = patch.units - existing.units;
       const liveBalance = currentBalance(meter);
-      await repo.meters.update(meter.id, {
+      await store.meters.update(meter.id, {
         balance: Math.max(0, +(liveBalance + delta).toFixed(2)),
         balanceAt: new Date(),
       });
     }
 
-    const updated = await repo.purchases.update(existing.id, patch);
+    const updated = await store.purchases.update(existing.id, patch);
     res.json(updated);
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update purchase' });
@@ -301,7 +324,9 @@ app.patch('/api/purchases/:id', requireAuth, async (req: AuthRequest, res: Respo
 
 app.delete('/api/purchases/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const deleted = await repo.purchases.deleteOwned(Number(req.params.id), req.userId!);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Purchase not found' });
+    const deleted = await store.purchases.deleteOwned(id, req.userId!);
     deleted ? res.status(204).end() : res.status(404).json({ error: 'Purchase not found' });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove purchase' });
@@ -311,8 +336,8 @@ app.delete('/api/purchases/:id', requireAuth, async (req: AuthRequest, res: Resp
 app.get('/api/usage/summary', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const [all, rawMeters] = await Promise.all([
-      repo.purchases.listByUser(req.userId!),
-      repo.meters.listByUser(req.userId!),
+      store.purchases.listByUser(req.userId!),
+      store.meters.listByUser(req.userId!),
     ]);
     const userMeters = await Promise.all(rawMeters.map(viewMeter));
 
@@ -386,7 +411,7 @@ app.get('/api/usage/summary', requireAuth, async (req: AuthRequest, res: Respons
 
 app.get('/api/alerts', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    res.json(await repo.alerts.getByUser(req.userId!));
+    res.json(await store.alerts.getByUser(req.userId!));
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load alerts' });
   }
@@ -401,10 +426,10 @@ app.put('/api/alerts', requireAuth, async (req: AuthRequest, res: Response) => {
     }
     if (b.channel === 'sms' && (!req.user!.phone || req.user!.isGuest)) {
       return res.status(400).json({
-        error: 'Sign in with Google and save your phone number in Settings to enable SMS alerts, or use In-app alerts.',
+        error: 'Create an account or sign in and save your phone number in Settings to enable SMS alerts, or use In-app alerts.',
       });
     }
-    const updated = await repo.alerts.updateByUser(req.userId!, {
+    const updated = await store.alerts.updateByUser(req.userId!, {
       low_days: clamp(b.low_days, 3),
       due_days: clamp(b.due_days, 4),
       channel: b.channel,
@@ -426,7 +451,7 @@ app.get('/api/alerts/feed', requireAuth, async (req: AuthRequest, res: Response)
 
 app.get('/api/alerts/history', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    res.json(await repo.notifications.listByUser(req.userId!, 25));
+    res.json(await store.notifications.listByUser(req.userId!, 25));
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load alert log' });
   }
@@ -434,7 +459,7 @@ app.get('/api/alerts/history', requireAuth, async (req: AuthRequest, res: Respon
 
 app.post('/api/alerts/history/read', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    await repo.notifications.markAllRead(req.userId!);
+    await store.notifications.markAllRead(req.userId!);
     res.json({ ok: true });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to mark alerts read' });

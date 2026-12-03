@@ -173,10 +173,10 @@ const TAB_TITLES = {
   settings: 'Settings',
 };
 
-/* ---------- API & Firebase Auth Layer ---------- */
+/* ---------- API & Auth Layer ---------- */
 async function ensureFreshToken() {
   const fb = window.KaneaFirebase;
-  if (fb && fb.auth && fb.auth.currentUser) {
+  if (fb && fb.auth && fb.auth.currentUser && (!S.user || !S.user.has_password)) {
     authToken = await fb.getCurrentIdToken(false);
   }
   return authToken;
@@ -197,7 +197,14 @@ async function api(path, opt = {}) {
     });
 
   let res = await doFetch(token);
-  if (res.status === 401 && !opt.skipAuthReset && window.KaneaFirebase && window.KaneaFirebase.auth && window.KaneaFirebase.auth.currentUser) {
+  if (
+    res.status === 401 &&
+    !opt.skipAuthReset &&
+    (!S.user || !S.user.has_password) &&
+    window.KaneaFirebase &&
+    window.KaneaFirebase.auth &&
+    window.KaneaFirebase.auth.currentUser
+  ) {
     authToken = await window.KaneaFirebase.getCurrentIdToken(true);
     if (authToken) res = await doFetch(authToken);
   }
@@ -255,6 +262,31 @@ async function startGuestSession() {
   S.screen = 'app';
   S.tab = 'home';
   await refreshWorkspace();
+  render();
+}
+
+async function signInWithEmailFlow(mode, payload, keepGuestData = true) {
+  const priorGuestToken = S.user && S.user.is_guest ? authToken : null;
+  if (window.KaneaFirebase) {
+    await window.KaneaFirebase.signOutFirebase().catch(() => {});
+  }
+  const endpoint = mode === 'register' ? '/auth/register' : '/auth/login';
+  const res = await api(endpoint, {
+    method: 'POST',
+    skipAuthReset: true,
+    tokenOverride: null,
+    body: {
+      ...payload,
+      keep_guest_data: Boolean(keepGuestData),
+      ...(keepGuestData && priorGuestToken ? { guest_token: priorGuestToken } : {}),
+    },
+  });
+  authToken = res.token;
+  S.user = res.user;
+  S.screen = 'app';
+  S.tab = 'home';
+  await refreshWorkspace();
+  toast(mode === 'register' ? 'Account created and saved' : 'Signed in to Kanea');
   render();
 }
 
@@ -2044,7 +2076,7 @@ function viewSettings() {
     el('h2', { className: 'panel-title', style: 'margin-bottom:14px;' }, 'Account & appearance'),
     !isGuest && S.user && S.user.email
       ? el('div', { className: 'field' },
-          el('label', {}, 'Signed-in Google email'),
+          el('label', {}, 'Account email'),
           el('div', { className: 'mut mono', style: 'padding:8px 0;' }, S.user.email)
         )
       : null,
@@ -2065,12 +2097,54 @@ function viewSettings() {
         ? el('button', {
             type: 'button',
             className: 'btn',
-            onclick: () => { S.screen = 'auth'; render(); },
-          }, 'Sign in with Google')
+            onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
+          }, 'Create account / Sign in')
         : null
     ),
     profileErr
   );
+
+  const pwErr = el('p', { className: 'err-text', role: 'alert' });
+  const pwSubmit = el('button', { type: 'submit', className: 'btn btn-secondary' }, 'Update password');
+  const passwordForm = !isGuest && S.user && S.user.has_password
+    ? el(
+        'form',
+        {
+          className: 'panel',
+          onsubmit: async (e) => {
+            e.preventDefault();
+            pwErr.textContent = '';
+            pwSubmit.disabled = true;
+            try {
+              const fd = Object.fromEntries(new FormData(passwordForm));
+              await api('/me/password', {
+                method: 'PATCH',
+                body: { current_password: fd.current_password, new_password: fd.new_password },
+              });
+              passwordForm.reset();
+              toast('Password updated');
+              pwSubmit.disabled = false;
+            } catch (err) {
+              pwErr.textContent = err.message;
+              pwSubmit.disabled = false;
+            }
+          },
+        },
+        el('h2', { className: 'panel-title', style: 'margin-bottom:14px;' }, 'Change password'),
+        el('div', { className: 'field-row' },
+          el('div', { className: 'field' },
+            el('label', { for: 'pw-cur' }, 'Current password'),
+            el('input', { id: 'pw-cur', name: 'current_password', type: 'password', required: true, autocomplete: 'current-password', className: 'input' })
+          ),
+          el('div', { className: 'field' },
+            el('label', { for: 'pw-new' }, 'New password (8+ characters)'),
+            el('input', { id: 'pw-new', name: 'new_password', type: 'password', minlength: 8, required: true, autocomplete: 'new-password', className: 'input' })
+          )
+        ),
+        pwErr,
+        pwSubmit
+      )
+    : null;
 
   const installCard = !S.isStandalone
     ? el(
@@ -2191,15 +2265,124 @@ function viewSettings() {
   return el(
     'div',
     { className: 'grid-2 anim-enter' },
-    el('div', { className: 'stack' }, alertForm, profileForm),
+    el('div', { className: 'stack' }, alertForm, profileForm, passwordForm),
     el('div', { className: 'stack' }, installCard, metersList, alertLogCard)
   );
 }
 
-/* ---------- Auth Screen (Google Sign-In + Skip Sign Up) ---------- */
+/* ---------- Auth Screen (Email Sign-Up/Login + Google Sign-In + Skip Sign Up) ---------- */
 function renderAuthScreen() {
+  const isRegister = S.authMode === 'register';
   const errEl = el('p', { className: 'err-text', role: 'alert' });
   let keepGuestData = true;
+
+  const submitBtn = el(
+    'button',
+    { type: 'submit', className: 'btn btn-full' },
+    isRegister ? 'Create account' : 'Sign in'
+  );
+
+  const authForm = el(
+    'form',
+    {
+      onsubmit: async (e) => {
+        e.preventDefault();
+        errEl.textContent = '';
+        submitBtn.disabled = true;
+        const fd = Object.fromEntries(new FormData(authForm));
+        try {
+          if (isRegister) {
+            await signInWithEmailFlow(
+              'register',
+              {
+                name: fd.name,
+                email: fd.email,
+                phone: fd.phone || '',
+                password: fd.password,
+              },
+              keepGuestData
+            );
+          } else {
+            await signInWithEmailFlow(
+              'login',
+              {
+                email: fd.email,
+                password: fd.password,
+              },
+              keepGuestData
+            );
+          }
+        } catch (err) {
+          errEl.textContent = err.message || 'Authentication failed';
+          submitBtn.disabled = false;
+        }
+      },
+    },
+    isRegister
+      ? el('div', { className: 'field' },
+          el('label', { for: 'a-name' }, 'Household / full name'),
+          el('input', {
+            id: 'a-name',
+            name: 'name',
+            className: 'input',
+            maxlength: 80,
+            required: true,
+            autocomplete: 'name',
+            placeholder: 'e.g. Mensah Household',
+          })
+        )
+      : null,
+    el('div', { className: 'field' },
+      el('label', { for: 'a-email' }, 'Email address'),
+      el('input', {
+        id: 'a-email',
+        name: 'email',
+        type: 'email',
+        className: 'input',
+        required: true,
+        autocomplete: 'email',
+        placeholder: 'you@example.com',
+      })
+    ),
+    isRegister
+      ? el('div', { className: 'field' },
+          el('label', { for: 'a-phone' }, 'Ghana phone number (optional, for SMS alerts)'),
+          el('input', {
+            id: 'a-phone',
+            name: 'phone',
+            type: 'tel',
+            className: 'input mono',
+            autocomplete: 'tel',
+            placeholder: '+233 XX XXX XXXX',
+          })
+        )
+      : null,
+    el('div', { className: 'field' },
+      el('label', { for: 'a-pass' }, isRegister ? 'Password (8+ characters)' : 'Password'),
+      el('input', {
+        id: 'a-pass',
+        name: 'password',
+        type: 'password',
+        className: 'input',
+        minlength: isRegister ? 8 : 1,
+        required: true,
+        autocomplete: isRegister ? 'new-password' : 'current-password',
+        placeholder: isRegister ? 'At least 8 characters' : 'Enter your password',
+      })
+    ),
+    S.user && S.user.is_guest
+      ? el('label', { className: 'check-row', style: 'margin-bottom:12px;' },
+          el('input', {
+            type: 'checkbox',
+            checked: true,
+            onchange: (e) => { keepGuestData = e.target.checked; },
+          }),
+          'Keep my current guest meters and history'
+        )
+      : null,
+    errEl,
+    submitBtn
+  );
 
   const googleIcon = svgEl('svg', { width: 18, height: 18, viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
     svgEl('path', { fill: '#4285F4', d: 'M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.5c-.3 1.5-1.1 2.8-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.7z' }),
@@ -2212,7 +2395,8 @@ function renderAuthScreen() {
     'button',
     {
       type: 'button',
-      className: 'btn btn-full',
+      className: 'btn btn-secondary btn-full',
+      style: 'margin-bottom:10px;',
       onclick: async () => {
         errEl.textContent = '';
         googleBtn.disabled = true;
@@ -2232,7 +2416,7 @@ function renderAuthScreen() {
     'button',
     {
       type: 'button',
-      className: 'btn btn-secondary btn-full',
+      className: 'btn btn-ghost btn-full',
       onclick: async () => {
         if (authToken && S.user) {
           S.screen = 'app';
@@ -2262,7 +2446,7 @@ function renderAuthScreen() {
           { className: 'auth-points' },
           el('div', { className: 'auth-point' }, el('strong', {}, 'Live kWh countdown'), ' — estimates days left based on your daily household usage.'),
           el('div', { className: 'auth-point' }, el('strong', {}, 'Tiered water calculator'), ' — breaks down GWCL charges band by band before the bill arrives.'),
-          el('div', { className: 'auth-point' }, el('strong', {}, 'Cloud-backed accounts'), ' — sign in with Google to save your meters across devices, or skip and track as a guest.')
+          el('div', { className: 'auth-point' }, el('strong', {}, 'Persistent household accounts'), ' — create an account with email or Google to save your meters and history permanently, or skip and track as a guest.')
         )
       ),
       el('div', { className: 'mut' }, 'Built for households in Ghana · Values in GH₵')
@@ -2273,24 +2457,29 @@ function renderAuthScreen() {
       el(
         'div',
         { className: 'auth-card' },
-        el('div', { style: 'display:flex;align-items:center;gap:12px;margin-bottom:14px;' },
-          brandLogo('logo-md'),
-          el('h2', { style: 'margin:0;' }, 'Sign in to Kanea')
+        el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;' },
+          el('div', { style: 'display:flex;align-items:center;gap:12px;' },
+            brandLogo('logo-md'),
+            el('h2', { style: 'margin:0;' }, isRegister ? 'Create your account' : 'Sign in to Kanea')
+          )
         ),
-        el('p', { className: 'mut', style: 'margin:0 0 20px;' }, 'Sign in with your Google account to save meters, purchase history, and tariff settings permanently.'),
-        S.user && S.user.is_guest
-          ? el('label', { className: 'check-row', style: 'margin-bottom:12px;' },
-              el('input', {
-                type: 'checkbox',
-                checked: true,
-                onchange: (e) => { keepGuestData = e.target.checked; },
-              }),
-              'Keep my current guest meters and history'
-            )
-          : null,
-        errEl,
-        googleBtn,
+        el(
+          'div',
+          { className: 'seg', style: 'width:100%;margin-bottom:18px;display:grid;grid-template-columns:1fr 1fr;' },
+          el('button', {
+            type: 'button',
+            className: isRegister ? 'on' : '',
+            onclick: () => { S.authMode = 'register'; render(); },
+          }, 'Create account'),
+          el('button', {
+            type: 'button',
+            className: !isRegister ? 'on' : '',
+            onclick: () => { S.authMode = 'login'; render(); },
+          }, 'Sign in')
+        ),
+        authForm,
         el('div', { className: 'auth-divider' }, 'or'),
+        googleBtn,
         skipBtn
       )
     )
@@ -2362,7 +2551,7 @@ function renderShell() {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
-              onclick: () => { S.screen = 'auth'; render(); },
+              onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
             }, 'Sign in')
           : el('button', {
               type: 'button',
@@ -2436,7 +2625,7 @@ function renderShell() {
         { className: 'guest-strip' },
         el('div', { className: 'guest-strip-text' },
           el('strong', {}, 'Guest session'),
-          ' — add your meters and track top-ups right away, or sign in with Google to save across devices and enable SMS alerts.'
+          ' — add your meters and track top-ups right away, or create a free account to save across devices and enable SMS alerts.'
         ),
         el(
           'div',
@@ -2444,8 +2633,8 @@ function renderShell() {
           el('button', {
             type: 'button',
             className: 'btn btn-sm',
-            onclick: () => { S.screen = 'auth'; render(); },
-          }, 'Sign in / Save account')
+            onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
+          }, 'Create account / Sign in')
         )
       )
     : null;

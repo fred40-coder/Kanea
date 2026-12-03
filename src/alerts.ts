@@ -1,10 +1,9 @@
 import cron from 'node-cron';
-import { repo, type DbMeter } from './db/repository.ts';
-import type { DbUser } from './db/users.ts';
+import { store, type AppMeter, type AppUser, type UserId } from './db/store.ts';
 import { viewMeter } from './meters.ts';
 import sendSms from './sms.ts';
 
-function buildAlertMessage(m: DbMeter, v: Awaited<ReturnType<typeof viewMeter>>) {
+function buildAlertMessage(m: AppMeter, v: Awaited<ReturnType<typeof viewMeter>>) {
   if (m.type === 'electricity' && 'days_left' in v) {
     return `Kanea: your electricity (${m.name}) runs out in about ${Math.max(0, Math.round(v.days_left))} day(s). Time to buy credit.`;
   }
@@ -15,7 +14,7 @@ function buildAlertMessage(m: DbMeter, v: Awaited<ReturnType<typeof viewMeter>>)
 
 export async function runAlertsCron() {
   try {
-    const rows = await repo.meters.listForSmsAlerts();
+    const rows = await store.meters.listForSmsAlerts();
     for (const row of rows) {
       const m = row.meter;
       if (!row.phone) continue;
@@ -29,12 +28,12 @@ export async function runAlertsCron() {
       const msg = buildAlertMessage(m, v);
       try {
         await sendSms(row.phone, msg);
-        await repo.meters.update(m.id, { lastAlertAt: new Date() });
-        await repo.notifications.create({ user_id: m.userId, channel: 'sms', message: msg, status: 'sent_sms' });
+        await store.meters.update(m.id, { lastAlertAt: new Date() });
+        await store.notifications.create({ user_id: m.userId, channel: 'sms', message: msg, status: 'sent_sms' });
       } catch (e: unknown) {
         const message = e instanceof Error ? e.message : 'SMS send failed';
         console.error('SMS failed:', message);
-        await repo.notifications.create({
+        await store.notifications.create({
           user_id: m.userId,
           channel: 'sms',
           message: `${msg} (Error: ${message})`,
@@ -47,10 +46,10 @@ export async function runAlertsCron() {
   }
 }
 
-export async function evaluateUserAlerts(userId: number) {
-  const settings = await repo.alerts.getByUser(userId);
+export async function evaluateUserAlerts(userId: UserId) {
+  const settings = await store.alerts.getByUser(userId);
   if (!settings.enabled) return [];
-  const rawMeters = await repo.meters.listByUser(userId);
+  const rawMeters = await store.meters.listByUser(userId);
   const meters = await Promise.all(rawMeters.map(viewMeter));
   const feed: Array<{
     meter_id: number;
@@ -90,8 +89,8 @@ export async function evaluateUserAlerts(userId: number) {
   return feed;
 }
 
-export async function checkAndDispatchUserAlerts(user: DbUser) {
-  const settings = await repo.alerts.getByUser(user.id);
+export async function checkAndDispatchUserAlerts(user: AppUser) {
+  const settings = await store.alerts.getByUser(user.id);
   if (!settings.enabled) {
     return { checked: 0, dispatched: 0, errors: [] as string[], message: 'Automatic alerts are disabled in settings.' };
   }
@@ -105,7 +104,7 @@ export async function checkAndDispatchUserAlerts(user: DbUser) {
   const errors: string[] = [];
 
   for (const item of active) {
-    const rawMeter = await repo.meters.findOwned(item.meter_id, user.id);
+    const rawMeter = await store.meters.findOwned(item.meter_id, user.id);
     if (!rawMeter) continue;
     const msg = buildAlertMessage(rawMeter, await viewMeter(rawMeter));
 
@@ -116,15 +115,15 @@ export async function checkAndDispatchUserAlerts(user: DbUser) {
       }
       try {
         await sendSms(user.phone, msg);
-        await repo.meters.update(rawMeter.id, { lastAlertAt: new Date() });
-        await repo.notifications.create({ user_id: user.id, channel: 'sms', message: msg, status: 'sent_sms' });
+        await store.meters.update(rawMeter.id, { lastAlertAt: new Date() });
+        await store.notifications.create({ user_id: user.id, channel: 'sms', message: msg, status: 'sent_sms' });
         dispatched += 1;
       } catch (err: unknown) {
         errors.push(`${item.meter_name}: ${err instanceof Error ? err.message : 'SMS failed'}`);
       }
     } else {
-      await repo.meters.update(rawMeter.id, { lastAlertAt: new Date() });
-      await repo.notifications.create({
+      await store.meters.update(rawMeter.id, { lastAlertAt: new Date() });
+      await store.notifications.create({
         user_id: user.id,
         channel: 'app',
         message: `${item.title} — ${item.message}`,
@@ -145,8 +144,8 @@ export async function checkAndDispatchUserAlerts(user: DbUser) {
   };
 }
 
-export async function sendTestAlert(user: DbUser) {
-  const settings = await repo.alerts.getByUser(user.id);
+export async function sendTestAlert(user: AppUser) {
+  const settings = await store.alerts.getByUser(user.id);
   const active = await evaluateUserAlerts(user.id);
   const msg = active.length
     ? `Kanea Alert: ${active[0].title} — ${active[0].message}`
@@ -165,7 +164,7 @@ export async function sendTestAlert(user: DbUser) {
       err.statusCode = 400;
       throw err;
     }
-    const notification = await repo.notifications.create({
+    const notification = await store.notifications.create({
       user_id: user.id,
       channel: 'sms',
       message: msg,
@@ -180,7 +179,7 @@ export async function sendTestAlert(user: DbUser) {
     };
   }
 
-  const notification = await repo.notifications.create({
+  const notification = await store.notifications.create({
     user_id: user.id,
     channel: 'app',
     message: msg,
