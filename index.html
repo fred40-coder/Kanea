@@ -3,22 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#14201A">
-<title>Kanea</title>
+<meta name="theme-color" content="#0B4F38">
+<meta name="description" content="Track prepaid electricity and water bills in Ghana — know when credit runs out and project your GWCL bill.">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Kanea">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>Kanea — Electricity &amp; Water Tracker</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="app" id="app"></div>
-<nav id="nav" class="hide" aria-label="Main">
-  <button data-act="go" data-to="home">Home</button>
-  <button data-act="go" data-to="buy">Buy</button>
-  <button data-act="go" data-to="water">Water</button>
-  <button data-act="go" data-to="usage">Usage</button>
-  <button data-act="go" data-to="settings">Settings</button>
-</nav>
-<div id="toast" class="hide" role="status"></div>
+<div id="app" class="app-root"></div>
+<div id="modal-root" class="modal-backdrop hide" aria-hidden="true"></div>
+<div id="toast" class="toast hide" role="status" aria-live="polite"></div>
 <script src="/app.js" defer></script>
 </body>
 </html>

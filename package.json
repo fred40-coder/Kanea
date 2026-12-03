@@ -3,11 +3,15 @@
   "version": "0.1.0",
   "description": "Track prepaid electricity and water bills in Ghana",
   "private": true,
-  "scripts": { "start": "node server/index.js", "dev": "node --watch server/index.js" },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "build": "node --check index.js && node --check db.js && node --check auth.js && node --check meters.js && node --check tariff.js && node --check alerts.js && node --check sms.js && node --check app.js && node --check sw.js",
+    "lint": "node --check index.js && node --check db.js && node --check auth.js && node --check meters.js && node --check tariff.js && node --check alerts.js && node --check sms.js && node --check app.js && node --check sw.js"
+  },
   "engines": { "node": ">=18" },
   "dependencies": {
     "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.0.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "express-rate-limit": "^7.4.0",
