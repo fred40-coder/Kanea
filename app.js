@@ -1915,13 +1915,25 @@ function initPWA() {
   }
 }
 
+function dismissBootLoader() {
+  const loader = document.getElementById('boot-loader');
+  if (!loader) return;
+  loader.classList.add('is-leaving');
+  setTimeout(() => loader.remove(), 280);
+}
+
 (async function boot() {
   initPWA();
+  const startedAt = Date.now();
   try {
     await startGuestSession();
   } catch (err) {
     toast(err.message || 'Could not load workspace');
     S.screen = 'auth';
     render();
+  } finally {
+    const elapsed = Date.now() - startedAt;
+    const wait = Math.max(0, 480 - elapsed);
+    setTimeout(dismissBootLoader, wait);
   }
 })();
