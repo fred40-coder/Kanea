@@ -1,21 +1,48 @@
 const db = require('./db');
 
-const bands = (type) => db.tariffs.listByType(type);
+const bands = (type, userId = null) => db.tariffs.listByType(type, userId);
 
-const elecRate = () => (bands('electricity')[0] || { rate_ghs: 2.04 }).rate_ghs;
-
-// Tiered water bill: each band charges only the m3 that fall inside it.
-function waterBill(m3) {
+function tieredCharge(units, list) {
   let total = 0;
-  for (const b of bands('water')) {
+  for (const b of list) {
     const hi = b.band_to == null ? Infinity : b.band_to;
-    if (m3 > b.band_from) total += (Math.min(m3, hi) - b.band_from) * b.rate_ghs;
+    if (units > b.band_from) {
+      total += (Math.min(units, hi) - b.band_from) * b.rate_ghs;
+    }
   }
   return total;
 }
 
-function waterBreakdown(m3) {
-  return bands('water').map((b) => {
+function elecUnitsFromAmount(amountGhs, userId = null) {
+  const list = bands('electricity', userId);
+  if (!list.length) return 0;
+  let remainingCost = Number(amountGhs) || 0;
+  let totalUnits = 0;
+  for (const b of list) {
+    if (remainingCost <= 0) break;
+    const width = b.band_to == null ? Infinity : Math.max(0, b.band_to - b.band_from);
+    const maxBandCost = width === Infinity ? Infinity : width * b.rate_ghs;
+    if (remainingCost <= maxBandCost) {
+      totalUnits += remainingCost / b.rate_ghs;
+      remainingCost = 0;
+    } else {
+      totalUnits += width;
+      remainingCost -= maxBandCost;
+    }
+  }
+  return totalUnits;
+}
+
+function elecCostFromUnits(units, userId = null) {
+  return tieredCharge(Number(units) || 0, bands('electricity', userId));
+}
+
+function waterBill(m3, userId = null) {
+  return tieredCharge(Number(m3) || 0, bands('water', userId));
+}
+
+function waterBreakdown(m3, userId = null) {
+  return bands('water', userId).map((b) => {
     const hi = b.band_to == null ? Infinity : b.band_to;
     const usedInBand = m3 > b.band_from ? Math.min(m3, hi) - b.band_from : 0;
     return {
@@ -29,4 +56,10 @@ function waterBreakdown(m3) {
   });
 }
 
-module.exports = { bands, elecRate, waterBill, waterBreakdown };
+module.exports = {
+  bands,
+  elecUnitsFromAmount,
+  elecCostFromUnits,
+  waterBill,
+  waterBreakdown,
+};

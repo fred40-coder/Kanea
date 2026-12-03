@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const path = require('path');
 
@@ -11,7 +12,7 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
 }
 
 const db = require('./db');
-const { router: authRouter, requireAuth, publicUser } = require('./auth');
+const { router: authRouter, requireAuth, publicUser, optionalUserId, phoneRe, normPhone } = require('./auth');
 const meters = require('./meters');
 const { bands } = require('./tariff');
 const alerts = require('./alerts');
@@ -28,49 +29,154 @@ app.use(helmet({
   },
 }));
 app.use(express.json({ limit: '24kb' }));
-app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 200, standardHeaders: true, legacyHeaders: false }));
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false }), authRouter);
+app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 240, standardHeaders: true, legacyHeaders: false }));
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 80, standardHeaders: true, legacyHeaders: false }), authRouter);
 
 const same = (a, b) => {
   a = Buffer.from(String(a)); b = Buffer.from(String(b));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
 
+function validateBands(list, unitLabel) {
+  if (!Array.isArray(list) || !list.length || list.length > 6) {
+    return `Provide 1 to 6 ${unitLabel} tariff bands`;
+  }
+  for (const b of list) {
+    const from = Number(b.band_from);
+    const rate = Number(b.rate_ghs);
+    const to = b.band_to === '' || b.band_to == null ? null : Number(b.band_to);
+    if (!Number.isFinite(from) || from < 0 || !Number.isFinite(rate) || rate <= 0 || rate > 500) {
+      return `Each ${unitLabel} band needs a valid start value and positive rate`;
+    }
+    if (to !== null && (!Number.isFinite(to) || to <= from)) {
+      return `Upper limit must be greater than start ${unitLabel}`;
+    }
+  }
+  return null;
+}
+
+function sanitizeBands(list) {
+  return list
+    .map((b) => ({
+      band_from: Number(b.band_from),
+      band_to: b.band_to == null || b.band_to === '' ? null : Number(b.band_to),
+      rate_ghs: +Number(b.rate_ghs).toFixed(4),
+      note: b.note ? String(b.note).trim().slice(0, 60) : null,
+    }))
+    .sort((a, b) => a.band_from - b.band_from);
+}
+
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
-app.get('/api/tariffs', (req, res) =>
+app.get('/api/tariffs', (req, res) => {
+  const uid = optionalUserId(req);
+  const electricity = bands('electricity', uid);
+  const water = bands('water', uid);
+  const isCustom = electricity.some((b) => b.is_custom) || water.some((b) => b.is_custom);
   res.json({
-    electricity: bands('electricity'),
-    water: bands('water'),
-    note: 'PURC residential benchmark rates (GH₵). Taxes and service charges may vary on receipts.',
-  })
-);
+    electricity,
+    water,
+    is_custom: isCustom,
+    note: isCustom
+      ? 'Custom household rates active. Reset anytime to PURC benchmark rates.'
+      : 'PURC residential benchmark rates (GH₵). Taxes and levies may vary on receipts.',
+  });
+});
 
-// Admin only: replace the bands for one utility, for example after a quarterly PURC review.
+app.put('/api/my-tariffs', requireAuth, (req, res) => {
+  const { electricity_rate, electricity_bands, water_bands } = req.body || {};
+
+  if (Array.isArray(electricity_bands)) {
+    const err = validateBands(electricity_bands, 'kWh');
+    if (err) return res.status(400).json({ error: err });
+    db.tariffs.replaceType('electricity', sanitizeBands(electricity_bands), req.userId);
+  } else if (electricity_rate !== undefined) {
+    const r = Number(electricity_rate);
+    if (!Number.isFinite(r) || r <= 0 || r > 500) {
+      return res.status(400).json({ error: 'Enter a valid electricity rate (GH₵/kWh)' });
+    }
+    db.tariffs.replaceType('electricity', [
+      { band_from: 0, band_to: null, rate_ghs: +r.toFixed(4), note: 'Custom household rate per kWh' },
+    ], req.userId);
+  }
+
+  if (Array.isArray(water_bands)) {
+    const err = validateBands(water_bands, 'm³');
+    if (err) return res.status(400).json({ error: err });
+    db.tariffs.replaceType('water', sanitizeBands(water_bands), req.userId);
+  }
+
+  const electricity = bands('electricity', req.userId);
+  const water = bands('water', req.userId);
+  res.json({
+    electricity,
+    water,
+    is_custom: electricity.some((b) => b.is_custom) || water.some((b) => b.is_custom),
+    note: 'Custom household rates active. Reset anytime to PURC benchmark rates.',
+  });
+});
+
+app.delete('/api/my-tariffs', requireAuth, (req, res) => {
+  db.tariffs.resetUserTariffs(req.userId);
+  res.json({
+    electricity: bands('electricity', req.userId),
+    water: bands('water', req.userId),
+    is_custom: false,
+    note: 'PURC residential benchmark rates (GH₵). Taxes and levies may vary on receipts.',
+  });
+});
+
+// Admin only: replace global default bands, for example after a quarterly PURC review.
 app.put('/api/tariffs', (req, res) => {
   if (!process.env.ADMIN_KEY || !same(req.get('x-admin-key') || '', process.env.ADMIN_KEY)) {
     return res.status(403).json({ error: 'Not allowed' });
   }
   const { type, bands: list } = req.body || {};
-  if (!['electricity', 'water'].includes(type) || !Array.isArray(list) || !list.length) {
-    return res.status(400).json({ error: 'Send a type and a list of bands' });
+  if (!['electricity', 'water'].includes(type)) {
+    return res.status(400).json({ error: 'Send a valid type (electricity or water)' });
   }
-  for (const b of list) {
-    if (!(Number(b.rate_ghs) > 0) || !(Number(b.band_from) >= 0)) {
-      return res.status(400).json({ error: 'Invalid band' });
-    }
-  }
-  db.tariffs.replaceType(type, list);
+  const err = validateBands(list, type === 'electricity' ? 'kWh' : 'm³');
+  if (err) return res.status(400).json({ error: err });
+  db.tariffs.replaceType(type, sanitizeBands(list), null);
   res.json({ ok: true });
 });
 
 app.get('/api/me', requireAuth, (req, res) => res.json(publicUser(req.user)));
 
 app.patch('/api/me', requireAuth, (req, res) => {
-  const name = String((req.body && req.body.name) || '').trim().slice(0, 80);
-  if (!name) return res.status(400).json({ error: 'Enter your name' });
-  const updated = db.users.update(req.userId, { name });
+  const b = req.body || {};
+  const patch = {};
+  if (b.name !== undefined) {
+    const name = String(b.name || '').trim().slice(0, 80);
+    if (!name) return res.status(400).json({ error: 'Enter your name' });
+    patch.name = name;
+  }
+  if (b.phone !== undefined && !req.user.is_guest) {
+    const ph = normPhone(b.phone);
+    if (!phoneRe.test(ph)) return res.status(400).json({ error: 'Enter a valid phone number' });
+    const existing = db.users.findByPhone(ph);
+    if (existing && existing.id !== req.userId) {
+      return res.status(409).json({ error: 'That phone number is already registered' });
+    }
+    patch.phone = ph;
+  }
+  const updated = db.users.update(req.userId, patch);
   res.json(publicUser(updated));
+});
+
+app.patch('/api/me/password', requireAuth, (req, res) => {
+  if (req.user.is_guest || !req.user.password_hash) {
+    return res.status(400).json({ error: 'Create an account first to set a password' });
+  }
+  const { current_password, new_password } = req.body || {};
+  if (!bcrypt.compareSync(String(current_password || ''), req.user.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+  if (!new_password || String(new_password).length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters' });
+  }
+  db.users.update(req.userId, { password_hash: bcrypt.hashSync(String(new_password), 10) });
+  res.json({ ok: true });
 });
 
 app.use('/api/meters', requireAuth, meters.router);
@@ -89,10 +195,56 @@ app.get('/api/purchases', requireAuth, (req, res) => {
     const term = String(q).trim().toLowerCase();
     list = list.filter((p) =>
       p.meter_name.toLowerCase().includes(term) ||
-      (p.meter_no && p.meter_no.toLowerCase().includes(term))
+      (p.meter_no && p.meter_no.toLowerCase().includes(term)) ||
+      (p.note && p.note.toLowerCase().includes(term))
     );
   }
   res.json(list.slice(0, 200));
+});
+
+app.patch('/api/purchases/:id', requireAuth, (req, res) => {
+  const existing = db.purchases.findOwned(req.params.id, req.userId);
+  if (!existing) return res.status(404).json({ error: 'Purchase not found' });
+
+  const b = req.body || {};
+  const patch = {};
+
+  if (b.amount_ghs !== undefined) {
+    const amt = Number(b.amount_ghs);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ error: 'Enter a valid amount in GH₵' });
+    }
+    patch.amount_ghs = +amt.toFixed(2);
+  }
+  if (b.units !== undefined) {
+    const units = Number(b.units);
+    if (!Number.isFinite(units) || units < 0 || units > 10000) {
+      return res.status(400).json({ error: 'Enter valid units' });
+    }
+    patch.units = +units.toFixed(2);
+  }
+  if (b.note !== undefined) {
+    patch.note = b.note ? String(b.note).trim().slice(0, 100) : null;
+  }
+  if (b.created_at !== undefined) {
+    const d = new Date(b.created_at);
+    if (Number.isNaN(d.getTime())) return res.status(400).json({ error: 'Invalid purchase date' });
+    patch.created_at = d.toISOString();
+  }
+
+  const meter = db.meters.findOwned(existing.meter_id, req.userId);
+  if (meter && meter.type === 'electricity' && patch.units !== undefined && patch.units !== existing.units) {
+    const delta = patch.units - existing.units;
+    const elapsedDays = (Date.now() - Date.parse(meter.balance_at)) / 864e5;
+    const liveBalance = Math.max(0, meter.balance - meter.daily_use * elapsedDays);
+    db.meters.update(meter.id, {
+      balance: Math.max(0, +(liveBalance + delta).toFixed(2)),
+      balance_at: new Date().toISOString(),
+    });
+  }
+
+  const updated = db.purchases.update(existing.id, patch);
+  res.json(updated);
 });
 
 app.delete('/api/purchases/:id', requireAuth, (req, res) => {
@@ -168,11 +320,16 @@ app.get('/api/alerts', requireAuth, (req, res) => res.json(db.alerts.getByUser(r
 app.put('/api/alerts', requireAuth, (req, res) => {
   const b = req.body || {};
   const clamp = (v, d) => Math.min(14, Math.max(1, parseInt(v, 10) || d));
-  const channel = ['sms', 'whatsapp', 'app'].includes(b.channel) ? b.channel : 'sms';
+  if (!['sms', 'app'].includes(b.channel)) {
+    return res.status(400).json({ error: 'Choose SMS or In-app alerts' });
+  }
+  if (b.channel === 'sms' && (!req.user.phone || req.user.is_guest)) {
+    return res.status(400).json({ error: 'Create an account with your phone number to enable SMS alerts, or use In-app alerts.' });
+  }
   const updated = db.alerts.updateByUser(req.userId, {
     low_days: clamp(b.low_days, 3),
     due_days: clamp(b.due_days, 4),
-    channel,
+    channel: b.channel,
     enabled: b.enabled ? 1 : 0,
   });
   res.json(updated);
@@ -180,6 +337,36 @@ app.put('/api/alerts', requireAuth, (req, res) => {
 
 app.get('/api/alerts/feed', requireAuth, (req, res) => {
   res.json(alerts.evaluateUserAlerts(req.userId));
+});
+
+app.get('/api/alerts/history', requireAuth, (req, res) => {
+  res.json(db.notifications.listByUser(req.userId, 25));
+});
+
+app.post('/api/alerts/history/read', requireAuth, (req, res) => {
+  db.notifications.markAllRead(req.userId);
+  res.json({ ok: true });
+});
+
+app.post('/api/alerts/check', requireAuth, async (req, res, next) => {
+  try {
+    const result = await alerts.checkAndDispatchUserAlerts(req.user);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/alerts/test', requireAuth, async (req, res, next) => {
+  try {
+    const result = await alerts.sendTestAlert(req.user);
+    res.json(result);
+  } catch (err) {
+    if (err.statusCode === 400) {
+      return res.status(400).json({ error: err.message });
+    }
+    next(err);
+  }
 });
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));

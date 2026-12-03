@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kanea-shell-v2';
+const CACHE_NAME = 'kanea-shell-v4';
 const SHELL_ASSETS = [
   '/',
   '/index.html',

@@ -62,7 +62,6 @@ function icon(name, size = 18) {
   );
 }
 
-/* Crisp Adinkrahene + Bolt inline SVG fallback if image fails */
 function adinkraFallbackSvg(size = 32) {
   return svgEl('svg', { width: size, height: size, viewBox: '0 0 128 128', 'aria-hidden': 'true' }, [
     svgEl('rect', { width: 128, height: 128, rx: 24, fill: '#0B4F38' }),
@@ -87,7 +86,7 @@ function brandLogo(sizeClass = 'logo-md') {
   return frame;
 }
 
-/* ---------- App & PWA State (Token strictly in JS memory) ---------- */
+/* ---------- App & PWA State (Token strictly in JS memory + HttpOnly cookie on server) ---------- */
 let authToken = null;
 let deferredInstallPrompt = null;
 
@@ -97,14 +96,15 @@ const S = {
   authMode: 'login',
   user: null,
   meters: [],
-  tariffs: { electricity: [], water: [], note: '' },
-  alerts: { low_days: 3, due_days: 4, channel: 'sms', enabled: 1 },
+  tariffs: { electricity: [], water: [], is_custom: false, note: '' },
+  alerts: { low_days: 3, due_days: 4, channel: 'app', enabled: 1 },
   alertFeed: [],
+  alertHistory: [],
   usageSummary: null,
   purchases: [],
   buyMode: 'c',
   buyMeterId: null,
-  buyValue: 100,
+  buyValue: '',
   ledgerType: 'all',
   ledgerSearch: '',
   confirmDeleteMeterId: null,
@@ -116,7 +116,7 @@ const S = {
   isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
 };
 
-/* ---------- Formatting ---------- */
+/* ---------- Formatting & Tariff Calculation ---------- */
 const DN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const fdt = (v) => {
@@ -125,6 +125,39 @@ const fdt = (v) => {
 };
 const gh = (n) => 'GH₵ ' + Number(n || 0).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const r1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+
+function calcElecUnitsFromAmount(amountGhs) {
+  const list = S.tariffs.electricity || [];
+  if (!list.length) return 0;
+  let remainingCost = Number(amountGhs) || 0;
+  let totalUnits = 0;
+  for (const b of list) {
+    if (remainingCost <= 0) break;
+    const width = b.band_to == null ? Infinity : Math.max(0, b.band_to - b.band_from);
+    const maxBandCost = width === Infinity ? Infinity : width * b.rate_ghs;
+    if (remainingCost <= maxBandCost) {
+      totalUnits += remainingCost / b.rate_ghs;
+      remainingCost = 0;
+    } else {
+      totalUnits += width;
+      remainingCost -= maxBandCost;
+    }
+  }
+  return totalUnits;
+}
+
+function calcElecCostFromUnits(units) {
+  const list = S.tariffs.electricity || [];
+  const u = Number(units) || 0;
+  let total = 0;
+  for (const b of list) {
+    const hi = b.band_to == null ? Infinity : b.band_to;
+    if (u > b.band_from) {
+      total += (Math.min(u, hi) - b.band_from) * b.rate_ghs;
+    }
+  }
+  return total;
+}
 
 const STATUS_LABELS = {
   electricity: { green: 'Good', amber: 'Getting low', red: 'Buy now' },
@@ -144,8 +177,10 @@ const TAB_TITLES = {
 async function api(path, opt = {}) {
   const res = await fetch('/api' + path, {
     method: opt.method || 'GET',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'Kanea',
       ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}),
     },
     body: opt.body ? JSON.stringify(opt.body) : undefined,
@@ -171,11 +206,12 @@ function toast(message) {
 }
 
 async function refreshWorkspace() {
-  const [meters, tariffs, alerts, alertFeed, usageSummary, purchases] = await Promise.all([
+  const [meters, tariffs, alerts, alertFeed, alertHistory, usageSummary, purchases] = await Promise.all([
     api('/meters'),
     api('/tariffs'),
     api('/alerts'),
     api('/alerts/feed'),
+    api('/alerts/history'),
     api('/usage/summary'),
     api('/purchases'),
   ]);
@@ -183,12 +219,15 @@ async function refreshWorkspace() {
   S.tariffs = tariffs;
   S.alerts = alerts;
   S.alertFeed = alertFeed;
+  S.alertHistory = alertHistory;
   S.usageSummary = usageSummary;
   S.purchases = purchases;
 
   const elecMeters = meters.filter((m) => m.type === 'electricity');
   if (elecMeters.length && !elecMeters.some((m) => String(m.id) === String(S.buyMeterId))) {
     S.buyMeterId = elecMeters[0].id;
+  } else if (!elecMeters.length) {
+    S.buyMeterId = null;
   }
 }
 
@@ -202,6 +241,20 @@ async function startGuestSession() {
   render();
 }
 
+async function restoreOrStartGuestSession() {
+  try {
+    const restored = await api('/auth/session', { skipAuthReset: true });
+    authToken = restored.token;
+    S.user = restored.user;
+    S.screen = 'app';
+    await refreshWorkspace();
+    render();
+    return;
+  } catch {
+    await startGuestSession();
+  }
+}
+
 /* ---------- Theme ---------- */
 function toggleTheme() {
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -211,10 +264,27 @@ function toggleTheme() {
   render();
 }
 
-/* ---------- PWA Install Flow ---------- */
-function openInstallGuideModal() {
+/* ---------- Modal System ---------- */
+function closeModal() {
   const root = document.getElementById('modal-root');
+  root.classList.add('hide');
+  root.setAttribute('aria-hidden', 'true');
+  root.replaceChildren();
+}
 
+function showModal(label, children) {
+  const root = document.getElementById('modal-root');
+  const card = el(
+    'div',
+    { className: 'modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': label },
+    children
+  );
+  root.replaceChildren(card);
+  root.classList.remove('hide');
+  root.setAttribute('aria-hidden', 'false');
+}
+
+function openInstallGuideModal() {
   const steps = S.isIOS
     ? [
         'Tap the Share button at the bottom of Safari.',
@@ -227,9 +297,7 @@ function openInstallGuideModal() {
         'Choose Install app / Add to Home Screen to launch Kanea standalone.',
       ];
 
-  const card = el(
-    'div',
-    { className: 'modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add Kanea to Home Screen' },
+  showModal('Add Kanea to Home Screen', [
     el(
       'div',
       { className: 'modal-head' },
@@ -255,12 +323,8 @@ function openInstallGuideModal() {
         )
       )
     ),
-    el('button', { type: 'button', className: 'btn btn-full', onclick: closeModal }, 'Got it')
-  );
-
-  root.replaceChildren(card);
-  root.classList.remove('hide');
-  root.setAttribute('aria-hidden', 'false');
+    el('button', { type: 'button', className: 'btn btn-full', onclick: closeModal }, 'Got it'),
+  ]);
 }
 
 async function triggerInstall() {
@@ -284,18 +348,9 @@ async function triggerInstall() {
   openInstallGuideModal();
 }
 
-/* ---------- Modal System ---------- */
-function closeModal() {
-  const root = document.getElementById('modal-root');
-  root.classList.add('hide');
-  root.setAttribute('aria-hidden', 'true');
-  root.replaceChildren();
-}
-
-function openMeterModal(existing = null) {
-  const root = document.getElementById('modal-root');
+function openMeterModal(existing = null, defaultType = 'electricity') {
   const isEdit = Boolean(existing);
-  let activeType = existing ? existing.type : 'electricity';
+  let activeType = existing ? existing.type : defaultType;
 
   const renderModal = () => {
     const isElec = activeType === 'electricity';
@@ -318,15 +373,15 @@ function openMeterModal(existing = null) {
                   ? {
                       name: fd.name,
                       meter_no: fd.meter_no,
-                      balance: Number(fd.balance),
-                      daily_use: Number(fd.daily_use),
+                      balance: fd.balance,
+                      daily_use: fd.daily_use,
                     }
                   : {
                       name: fd.name,
                       meter_no: fd.meter_no,
-                      used_this_month: Number(fd.used_this_month),
-                      monthly_use: Number(fd.monthly_use),
-                      due_day: Number(fd.due_day),
+                      used_this_month: fd.used_this_month,
+                      monthly_use: fd.monthly_use,
+                      due_day: fd.due_day,
                     },
               });
               toast('Meter updated');
@@ -338,16 +393,16 @@ function openMeterModal(existing = null) {
                       type: 'electricity',
                       name: fd.name,
                       meter_no: fd.meter_no,
-                      balance: Number(fd.balance),
-                      daily_use: Number(fd.daily_use),
+                      balance: fd.balance,
+                      daily_use: fd.daily_use,
                     }
                   : {
                       type: 'water',
                       name: fd.name,
                       meter_no: fd.meter_no,
-                      used_this_month: Number(fd.used_this_month),
-                      monthly_use: Number(fd.monthly_use),
-                      due_day: Number(fd.due_day),
+                      used_this_month: fd.used_this_month,
+                      monthly_use: fd.monthly_use,
+                      due_day: fd.due_day,
                     },
               });
               toast('Meter added');
@@ -395,7 +450,8 @@ function openMeterModal(existing = null) {
             className: 'input',
             maxlength: 60,
             required: true,
-            value: existing ? existing.name : (isElec ? 'Home Prepaid' : 'Home Water'),
+            placeholder: isElec ? 'e.g. Main House ECG' : 'e.g. House Water',
+            value: existing ? existing.name : '',
           })
         ),
         el(
@@ -407,7 +463,7 @@ function openMeterModal(existing = null) {
             name: 'meter_no',
             className: 'input mono',
             maxlength: 30,
-            placeholder: isElec ? 'P192-4481-09' : 'W-0842-AC',
+            placeholder: isElec ? 'Printed on meter card' : 'GWCL account number',
             value: existing && existing.meter_no ? existing.meter_no : '',
           })
         )
@@ -426,8 +482,10 @@ function openMeterModal(existing = null) {
                 type: 'number',
                 step: '0.1',
                 min: '0',
+                required: true,
+                placeholder: 'e.g. 32.5',
                 className: 'input mono',
-                value: existing ? existing.balance_kwh : 40,
+                value: existing ? existing.balance_kwh : '',
               })
             ),
             el(
@@ -440,8 +498,10 @@ function openMeterModal(existing = null) {
                 type: 'number',
                 step: '0.1',
                 min: '0.1',
+                required: true,
+                placeholder: 'e.g. 5.5',
                 className: 'input mono',
-                value: existing ? existing.daily_use : 6,
+                value: existing ? existing.daily_use : '',
               })
             )
           )
@@ -459,8 +519,10 @@ function openMeterModal(existing = null) {
                   type: 'number',
                   step: '0.1',
                   min: '0',
+                  required: true,
+                  placeholder: 'e.g. 0',
                   className: 'input mono',
-                  value: existing ? existing.used_m3 : 2,
+                  value: existing ? existing.used_m3 : '',
                 })
               ),
               el(
@@ -473,8 +535,10 @@ function openMeterModal(existing = null) {
                   type: 'number',
                   step: '0.5',
                   min: '0.5',
+                  required: true,
+                  placeholder: 'e.g. 8',
                   className: 'input mono',
-                  value: existing ? existing.monthly_use : 8,
+                  value: existing ? existing.monthly_use : '',
                 })
               )
             ),
@@ -488,8 +552,10 @@ function openMeterModal(existing = null) {
                 type: 'number',
                 min: '1',
                 max: '28',
+                required: true,
+                placeholder: 'Day of month (1–28)',
                 className: 'input mono',
-                value: existing ? existing.due_day : 14,
+                value: existing ? existing.due_day : '',
               })
             ),
           ],
@@ -502,30 +568,429 @@ function openMeterModal(existing = null) {
       )
     );
 
-    const card = el(
-      'div',
-      { className: 'modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': isEdit ? 'Edit meter' : 'Add meter' },
+    showModal(isEdit ? 'Edit meter' : 'Add meter', [
       el(
         'div',
         { className: 'modal-head' },
         el('h2', { style: 'font-size:19px;' }, isEdit ? 'Edit meter' : 'Add a utility meter'),
         el('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Close', onclick: closeModal }, icon('close', 18))
       ),
-      form
-    );
-
-    root.replaceChildren(card);
-    root.classList.remove('hide');
-    root.setAttribute('aria-hidden', 'false');
+      form,
+    ]);
   };
 
   renderModal();
 }
 
+async function openMeterDetailModal(m) {
+  const isElec = m.type === 'electricity';
+  const readingsBox = el('div', { className: 'alert-list' }, el('p', { className: 'mut' }, 'Loading readings...'));
+  const errEl = el('p', { className: 'err-text', role: 'alert' });
+  const submitBtn = el('button', { type: 'submit', className: 'btn' }, 'Log reading');
+
+  const form = el(
+    'form',
+    {
+      style: 'margin-bottom:18px;padding-bottom:18px;border-bottom:1px solid var(--line);',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        errEl.textContent = '';
+        submitBtn.disabled = true;
+        const fd = Object.fromEntries(new FormData(form));
+        try {
+          const res = await api(`/meters/${m.id}/readings`, {
+            method: 'POST',
+            body: {
+              value: Number(fd.value),
+              note: fd.note,
+              update_daily_use: Boolean(form.querySelector('[name="update_daily_use"]') && form.querySelector('[name="update_daily_use"]').checked),
+            },
+          });
+          await refreshWorkspace();
+          const obs = res.observed_daily_use ? ` (observed ${res.observed_daily_use} kWh/day)` : '';
+          toast(`Reading saved${obs}`);
+          closeModal();
+          render();
+        } catch (err) {
+          errEl.textContent = err.message;
+          submitBtn.disabled = false;
+        }
+      },
+    },
+    el('div', { className: 'field-row' },
+      el('div', { className: 'field' },
+        el('label', { for: 'r-val' }, isElec ? 'Meter balance reading (kWh)' : 'Water used this month (m³)'),
+        el('input', {
+          id: 'r-val',
+          name: 'value',
+          type: 'number',
+          step: '0.1',
+          min: '0',
+          className: 'input mono',
+          required: true,
+          value: isElec ? m.balance_kwh : m.used_m3,
+        })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'r-note' }, 'Note (optional)'),
+        el('input', {
+          id: 'r-note',
+          name: 'note',
+          className: 'input',
+          maxlength: 100,
+          placeholder: 'Optional check note',
+        })
+      )
+    ),
+    isElec
+      ? el('label', { className: 'check-row', style: 'margin-bottom:8px;' },
+          el('input', { type: 'checkbox', name: 'update_daily_use', checked: true }),
+          'Auto-update daily kWh average from previous reading'
+        )
+      : null,
+    errEl,
+    submitBtn
+  );
+
+  showModal(m.name, [
+    el(
+      'div',
+      { className: 'modal-head' },
+      el('div', {},
+        el('h2', { style: 'font-size:19px;' }, m.name),
+        el('div', { className: 'mut' }, `${isElec ? 'Electricity' : 'Water'}${m.meter_no ? ' · ' + m.meter_no : ''}`)
+      ),
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Close', onclick: closeModal }, icon('close', 18))
+    ),
+    form,
+    el('div', { style: 'font-weight:600;font-size:14px;margin-bottom:10px;' }, 'Recent meter readings'),
+    readingsBox,
+  ]);
+
+  try {
+    const list = await api(`/meters/${m.id}/readings`);
+    if (!list.length) {
+      readingsBox.replaceChildren(el('p', { className: 'mut', style: 'margin:0;' }, 'No logged readings yet.'));
+    } else {
+      readingsBox.replaceChildren(
+        list.slice(0, 8).map((r) =>
+          el('div', { className: 'alert-row' },
+            el('div', {},
+              el('div', { className: 'alert-title' }, fdt(r.created_at)),
+              r.note ? el('div', { className: 'alert-msg' }, r.note) : null
+            ),
+            el('span', { className: 'mono', style: 'font-weight:600;' }, `${r.value} ${isElec ? 'kWh' : 'm³'}`)
+          )
+        )
+      );
+    }
+  } catch (err) {
+    readingsBox.replaceChildren(el('p', { className: 'err-text', style: 'margin:0;' }, err.message));
+  }
+}
+
+function openTariffModal() {
+  const elecBands = (S.tariffs.electricity || []).map((b) => ({
+    band_from: b.band_from,
+    band_to: b.band_to,
+    rate_ghs: b.rate_ghs,
+    note: b.note || '',
+  }));
+  const waterBands = (S.tariffs.water || []).map((b) => ({
+    band_from: b.band_from,
+    band_to: b.band_to,
+    rate_ghs: b.rate_ghs,
+    note: b.note || '',
+  }));
+
+  if (!elecBands.length) elecBands.push({ band_from: 0, band_to: null, rate_ghs: '', note: '' });
+  if (!waterBands.length) waterBands.push({ band_from: 0, band_to: null, rate_ghs: '', note: '' });
+
+  const renderModal = () => {
+    const errEl = el('p', { className: 'err-text', role: 'alert' });
+    const saveBtn = el('button', { type: 'submit', className: 'btn' }, 'Save tariff rates');
+
+    function bandSection(title, list, unit) {
+      return el(
+        'div',
+        { style: 'margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid var(--line);' },
+        el(
+          'div',
+          { style: 'display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;' },
+          el('div', { style: 'font-weight:600;font-size:14px;' }, title),
+          list.length < 6
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-sm',
+                onclick: () => {
+                  const last = list[list.length - 1];
+                  const nextFrom = last && last.band_to != null && last.band_to !== '' ? Number(last.band_to) : (last ? Number(last.band_from) + 5 : 0);
+                  if (last && (last.band_to == null || last.band_to === '')) {
+                    last.band_to = nextFrom;
+                  }
+                  list.push({ band_from: nextFrom, band_to: null, rate_ghs: '', note: '' });
+                  renderModal();
+                },
+              }, '+ Add band')
+            : null
+        ),
+        list.map((b, idx) =>
+          el(
+            'div',
+            { style: 'display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;align-items:end;margin-bottom:8px;' },
+            el('div', {},
+              idx === 0 ? el('label', { style: 'display:block;font-size:11px;color:var(--mut);margin-bottom:4px;' }, `From (${unit})`) : null,
+              el('input', {
+                type: 'number',
+                step: '0.1',
+                min: '0',
+                required: true,
+                className: 'input mono',
+                value: b.band_from,
+                oninput: (e) => { b.band_from = e.target.value; },
+              })
+            ),
+            el('div', {},
+              idx === 0 ? el('label', { style: 'display:block;font-size:11px;color:var(--mut);margin-bottom:4px;' }, `To (blank = ∞)`) : null,
+              el('input', {
+                type: 'number',
+                step: '0.1',
+                min: '0.1',
+                placeholder: '∞',
+                className: 'input mono',
+                value: b.band_to == null ? '' : b.band_to,
+                oninput: (e) => { b.band_to = e.target.value === '' ? null : e.target.value; },
+              })
+            ),
+            el('div', {},
+              idx === 0 ? el('label', { style: 'display:block;font-size:11px;color:var(--mut);margin-bottom:4px;' }, `GH₵ / ${unit}`) : null,
+              el('input', {
+                type: 'number',
+                step: '0.01',
+                min: '0.01',
+                required: true,
+                className: 'input mono',
+                value: b.rate_ghs,
+                oninput: (e) => { b.rate_ghs = e.target.value; },
+              })
+            ),
+            list.length > 1
+              ? el('button', {
+                  type: 'button',
+                  className: 'btn btn-ghost btn-sm',
+                  'aria-label': 'Remove band',
+                  onclick: () => {
+                    list.splice(idx, 1);
+                    renderModal();
+                  },
+                }, icon('close', 16))
+              : el('span', {})
+          )
+        )
+      );
+    }
+
+    const form = el(
+      'form',
+      {
+        onsubmit: async (e) => {
+          e.preventDefault();
+          errEl.textContent = '';
+          saveBtn.disabled = true;
+          try {
+            await api('/my-tariffs', {
+              method: 'PUT',
+              body: {
+                electricity_bands: elecBands.map((b) => ({
+                  band_from: Number(b.band_from),
+                  band_to: b.band_to == null || b.band_to === '' ? null : Number(b.band_to),
+                  rate_ghs: Number(b.rate_ghs),
+                  note: b.band_to == null || b.band_to === '' ? `Above ${b.band_from} kWh` : `${b.band_from}–${b.band_to} kWh`,
+                })),
+                water_bands: waterBands.map((b) => ({
+                  band_from: Number(b.band_from),
+                  band_to: b.band_to == null || b.band_to === '' ? null : Number(b.band_to),
+                  rate_ghs: Number(b.rate_ghs),
+                  note: b.band_to == null || b.band_to === '' ? `Above ${b.band_from} m³` : `${b.band_from}–${b.band_to} m³`,
+                })),
+              },
+            });
+            await refreshWorkspace();
+            toast('Custom tariff rates saved');
+            closeModal();
+            render();
+          } catch (err) {
+            errEl.textContent = err.message;
+            saveBtn.disabled = false;
+          }
+        },
+      },
+      bandSection('Electricity tariff bands (ECG)', elecBands, 'kWh'),
+      bandSection('Water tariff bands (GWCL)', waterBands, 'm³'),
+      errEl,
+      el('div', { style: 'display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;' },
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm',
+          onclick: async () => {
+            await api('/my-tariffs', { method: 'DELETE' });
+            await refreshWorkspace();
+            toast('Reset to PURC benchmark defaults');
+            closeModal();
+            render();
+          },
+        }, 'Reset to defaults'),
+        el('div', { style: 'display:flex;gap:10px;' },
+          el('button', { type: 'button', className: 'btn btn-secondary', onclick: closeModal }, 'Cancel'),
+          saveBtn
+        )
+      )
+    );
+
+    showModal('Customize Utility Tariffs', [
+      el(
+        'div',
+        { className: 'modal-head' },
+        el('h2', { style: 'font-size:19px;' }, 'Customize Utility Tariffs'),
+        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Close', onclick: closeModal }, icon('close', 18))
+      ),
+      form,
+    ]);
+  };
+
+  renderModal();
+}
+
+function openPayWaterModal(m) {
+  const errEl = el('p', { className: 'err-text', role: 'alert' });
+  const submitBtn = el('button', { type: 'submit', className: 'btn' }, 'Confirm payment');
+
+  const form = el(
+    'form',
+    {
+      onsubmit: async (e) => {
+        e.preventDefault();
+        errEl.textContent = '';
+        submitBtn.disabled = true;
+        const fd = Object.fromEntries(new FormData(form));
+        try {
+          await api(`/meters/${m.id}/pay-bill`, {
+            method: 'POST',
+            body: { amount_ghs: Number(fd.amount_ghs), note: fd.note },
+          });
+          await refreshWorkspace();
+          toast(`Bill marked paid for ${m.name}`);
+          closeModal();
+          render();
+        } catch (err) {
+          errEl.textContent = err.message;
+          submitBtn.disabled = false;
+        }
+      },
+    },
+    el('div', { className: 'field' },
+      el('label', { for: 'pw-amt' }, 'Amount paid (GH₵)'),
+      el('input', { id: 'pw-amt', name: 'amount_ghs', type: 'number', step: '0.01', min: '0.5', className: 'input mono', required: true, value: m.estimated_bill })
+    ),
+    el('div', { className: 'field' },
+      el('label', { for: 'pw-note' }, 'Receipt note (optional)'),
+      el('input', { id: 'pw-note', name: 'note', className: 'input', maxlength: 100, placeholder: 'Payment channel or reference' })
+    ),
+    errEl,
+    el('div', { style: 'display:flex;justify-content:flex-end;gap:10px;' },
+      el('button', { type: 'button', className: 'btn btn-secondary', onclick: closeModal }, 'Cancel'),
+      submitBtn
+    )
+  );
+
+  showModal(`Pay ${m.name}`, [
+    el('div', { className: 'modal-head' },
+      el('div', {},
+        el('h2', { style: 'font-size:19px;' }, `Pay ${m.name}`),
+        el('div', { className: 'mut' }, 'Resets current month usage to 0 m³ and logs payment')
+      ),
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Close', onclick: closeModal }, icon('close', 18))
+    ),
+    form,
+  ]);
+}
+
+function openEditPurchaseModal(p) {
+  const errEl = el('p', { className: 'err-text', role: 'alert' });
+  const submitBtn = el('button', { type: 'submit', className: 'btn' }, 'Save transaction');
+  const unitLabel = p.meter_type === 'electricity' ? 'kWh' : 'm³';
+
+  const form = el(
+    'form',
+    {
+      onsubmit: async (e) => {
+        e.preventDefault();
+        errEl.textContent = '';
+        submitBtn.disabled = true;
+        const fd = Object.fromEntries(new FormData(form));
+        try {
+          await api(`/purchases/${p.id}`, {
+            method: 'PATCH',
+            body: {
+              amount_ghs: Number(fd.amount_ghs),
+              units: Number(fd.units),
+              note: fd.note,
+              created_at: fd.date ? `${fd.date}T12:00:00.000Z` : undefined,
+            },
+          });
+          await refreshWorkspace();
+          toast('Transaction updated');
+          closeModal();
+          render();
+        } catch (err) {
+          errEl.textContent = err.message;
+          submitBtn.disabled = false;
+        }
+      },
+    },
+    el('div', { className: 'field-row' },
+      el('div', { className: 'field' },
+        el('label', { for: 'ep-amt' }, 'Amount (GH₵)'),
+        el('input', { id: 'ep-amt', name: 'amount_ghs', type: 'number', step: '0.01', min: '0.01', className: 'input mono', required: true, value: p.amount_ghs })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'ep-units' }, `Units (${unitLabel})`),
+        el('input', { id: 'ep-units', name: 'units', type: 'number', step: '0.01', min: '0', className: 'input mono', required: true, value: p.units })
+      )
+    ),
+    el('div', { className: 'field-row' },
+      el('div', { className: 'field' },
+        el('label', { for: 'ep-date' }, 'Date'),
+        el('input', { id: 'ep-date', name: 'date', type: 'date', className: 'input mono', required: true, value: p.created_at.slice(0, 10) })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'ep-note' }, 'Receipt note'),
+        el('input', { id: 'ep-note', name: 'note', className: 'input', maxlength: 100, value: p.note || '' })
+      )
+    ),
+    errEl,
+    el('div', { style: 'display:flex;justify-content:flex-end;gap:10px;' },
+      el('button', { type: 'button', className: 'btn btn-secondary', onclick: closeModal }, 'Cancel'),
+      submitBtn
+    )
+  );
+
+  showModal('Edit transaction', [
+    el('div', { className: 'modal-head' },
+      el('div', {},
+        el('h2', { style: 'font-size:19px;' }, `Edit ${p.meter_name}`),
+        el('div', { className: 'mut' }, p.meter_type === 'electricity' ? 'Updates purchase record and adjusts meter kWh balance' : 'Updates water bill payment record')
+      ),
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Close', onclick: closeModal }, icon('close', 18))
+    ),
+    form,
+  ]);
+}
+
 /* ---------- Components ---------- */
 function renderMeterCard(m, index = 0) {
   const isElec = m.type === 'electricity';
-  const statusLabel = STATUS_LABELS[m.type][m.status] || 'Nominal';
+  const statusLabel = STATUS_LABELS[m.type][m.status] || 'Normal';
   const statusCls = STATUS_CLS[m.status] || 'g';
 
   const pct = isElec
@@ -578,14 +1043,9 @@ function renderMeterCard(m, index = 0) {
     el(
       'div',
       { className: 'meter-foot' },
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'btn btn-secondary btn-sm',
-          onclick: () => openMeterModal(m),
-        },
-        'Edit & calibrate'
+      el('div', { style: 'display:flex;gap:8px;' },
+        el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => openMeterDetailModal(m) }, 'Log reading'),
+        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => openMeterModal(m) }, 'Edit')
       ),
       el(
         'button',
@@ -742,9 +1202,13 @@ function viewOverview() {
     : el(
         'div',
         { className: 'panel empty-box anim-enter' },
-        el('h3', {}, 'No meters added yet'),
-        el('p', { className: 'mut', style: 'margin:0 0 16px;' }, 'Add your ECG prepaid or GWCL water meter to start tracking balances and bills.'),
-        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null) }, 'Add your first meter')
+        el('h3', {}, 'Set up your household meters'),
+        el('p', { className: 'mut', style: 'margin:0 auto 18px;max-width:44ch;' }, 'Add your ECG prepaid electricity meter or GWCL water meter with your actual current balance and daily usage to begin live tracking.'),
+        el('div', { style: 'display:flex;flex-wrap:wrap;justify-content:center;gap:10px;' },
+          el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, 'electricity') }, 'Add Electricity Meter'),
+          el('button', { type: 'button', className: 'btn btn-secondary', onclick: () => openMeterModal(null, 'water') }, 'Add Water Meter'),
+          el('button', { type: 'button', className: 'btn btn-ghost', onclick: openTariffModal }, 'Review Tariff Rates')
+        )
       );
 
   const alertsPanel = el(
@@ -849,7 +1313,8 @@ function viewOverview() {
 function viewBuy() {
   const elecMeters = S.meters.filter((m) => m.type === 'electricity');
   const waterMeters = S.meters.filter((m) => m.type === 'water');
-  const rate = (S.tariffs.electricity[0] && S.tariffs.electricity[0].rate_ghs) || 2.04;
+  const elecBands = S.tariffs.electricity || [];
+  const primaryRate = elecBands[0] ? elecBands[0].rate_ghs : 0;
   const isKwh = S.buyMode === 'k';
 
   const selectedMeter = elecMeters.find((m) => String(m.id) === String(S.buyMeterId)) || elecMeters[0] || null;
@@ -861,31 +1326,57 @@ function viewBuy() {
     id: 'buy-amt',
     type: 'number',
     step: '0.01',
-    min: '1',
+    min: '0.1',
     className: 'input input-lg',
+    placeholder: isKwh ? '0.0 kWh' : '0.00 GH₵',
     value: S.buyValue,
     required: true,
+  });
+  const dateInput = el('input', {
+    id: 'buy-date',
+    name: 'purchased_at',
+    type: 'date',
+    className: 'input mono',
+    value: new Date().toISOString().slice(0, 10),
+  });
+  const noteInput = el('input', {
+    id: 'buy-note',
+    name: 'note',
+    className: 'input',
+    maxlength: 100,
+    placeholder: 'Optional vendor or STS token reference',
   });
 
   function updateCalc() {
     const val = parseFloat(amtInput.value) || 0;
-    S.buyValue = val;
+    S.buyValue = amtInput.value;
+    if (val <= 0 || !elecBands.length) {
+      previewEl.replaceChildren(
+        el('div', { className: 'mut' }, 'Enter an amount or tap a quick value above to calculate kWh units and updated meter days.')
+      );
+      return;
+    }
+
     const m = elecMeters.find((x) => String(x.id) === String(S.buyMeterId));
-    const kwh = isKwh ? val : val / rate;
-    const cost = isKwh ? val * rate : val;
-    const daily = m ? Math.max(0.1, m.daily_use) : 6;
+    const kwh = isKwh ? val : calcElecUnitsFromAmount(val);
+    const cost = isKwh ? calcElecCostFromUnits(val) : val;
     const newBal = (m ? m.balance_kwh : 0) + kwh;
-    const extraDays = Math.round(kwh / daily);
-    const runOut = new Date(Date.now() + (newBal / daily) * 864e5);
+
+    let forecastLine = `New balance ${r1(newBal)} kWh`;
+    if (m && m.daily_use > 0) {
+      const extraDays = Math.round(kwh / m.daily_use);
+      const runOut = new Date(Date.now() + (newBal / m.daily_use) * 864e5);
+      forecastLine = `Adds ~${extraDays} day(s) · New balance ${r1(newBal)} kWh · Runs out around ${fdt(runOut)}`;
+    }
 
     previewEl.replaceChildren(
-      el('div', { className: 'mut' }, 'Estimated purchase summary'),
+      el('div', { className: 'mut' }, 'Purchase calculation'),
       el('div', { className: 'meter-metric', style: 'margin:6px 0 8px;' },
         el('span', { className: 'meter-metric-val' }, `${r1(kwh)} kWh`),
         el('span', { className: 'meter-metric-unit' }, `for ${gh(cost)}`)
       ),
-      el('div', { className: 'meter-detail' }, `Adds ~${extraDays} day(s) · New balance ${r1(newBal)} kWh · Runs out around ${fdt(runOut)}`),
-      el('div', { className: 'mut', style: 'margin-top:10px;' }, `Calculated at ${gh(rate)} / kWh. Exact receipt units depend on levies and lifeline bands.`)
+      el('div', { className: 'meter-detail' }, forecastLine),
+      el('div', { className: 'mut', style: 'margin-top:10px;' }, `Calculated using your active ${elecBands.length > 1 ? 'tiered electricity bands' : `${gh(primaryRate)} / kWh rate`}.`)
     );
   }
 
@@ -905,8 +1396,13 @@ function viewBuy() {
             submitBtn.disabled = true;
             try {
               const val = parseFloat(amtInput.value) || 0;
-              const body = isKwh ? { units: val } : { amount_ghs: val };
+              const body = {
+                ...(isKwh ? { units: val } : { amount_ghs: val }),
+                note: noteInput.value.trim() || undefined,
+                purchased_at: dateInput.value ? `${dateInput.value}T12:00:00.000Z` : undefined,
+              };
               const r = await api(`/meters/${S.buyMeterId}/purchases`, { method: 'POST', body });
+              S.buyValue = '';
               await refreshWorkspace();
               toast(`Added ${r.units} kWh (${gh(r.amount_ghs)})`);
               S.tab = 'home';
@@ -926,12 +1422,12 @@ function viewBuy() {
             el('button', {
               type: 'button',
               className: !isKwh ? 'on' : '',
-              onclick: () => { S.buyMode = 'c'; S.buyValue = 100; render(); },
+              onclick: () => { S.buyMode = 'c'; S.buyValue = ''; render(); },
             }, 'Pay GH₵'),
             el('button', {
               type: 'button',
               className: isKwh ? 'on' : '',
-              onclick: () => { S.buyMode = 'k'; S.buyValue = 50; render(); },
+              onclick: () => { S.buyMode = 'k'; S.buyValue = ''; render(); },
             }, 'Buy kWh')
           )
         ),
@@ -970,7 +1466,11 @@ function viewBuy() {
             )
           )
         ),
-        el('div', { style: 'margin:16px 0;' }, previewEl),
+        el('div', { className: 'field-row' },
+          el('div', { className: 'field' }, el('label', { for: 'buy-date' }, 'Purchase date'), dateInput),
+          el('div', { className: 'field' }, el('label', { for: 'buy-note' }, 'Receipt / token note'), noteInput)
+        ),
+        el('div', { style: 'margin:12px 0 16px;' }, previewEl),
         errEl,
         submitBtn
       )
@@ -979,7 +1479,7 @@ function viewBuy() {
         { className: 'panel empty-box' },
         el('h3', {}, 'No electricity meters yet'),
         el('p', { className: 'mut', style: 'margin:0 0 16px;' }, 'Add a prepaid electricity meter to record purchases and estimate days remaining.'),
-        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null) }, 'Add electricity meter')
+        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, 'electricity') }, 'Add electricity meter')
       );
 
   const waterSide = el(
@@ -988,12 +1488,24 @@ function viewBuy() {
     el(
       'div',
       { className: 'panel' },
-      el('h3', { className: 'panel-title', style: 'margin-bottom:6px;' }, 'PURC Electricity Rate'),
-      el('div', { className: 'meter-metric', style: 'margin:4px 0 8px;' },
-        el('span', { className: 'meter-metric-val' }, gh(rate)),
-        el('span', { className: 'meter-metric-unit' }, 'per kWh')
+      el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
+        el('h3', { className: 'panel-title' }, 'Electricity Tariff'),
+        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: openTariffModal }, 'Customize')
       ),
-      el('p', { className: 'mut', style: 'margin:0;' }, S.tariffs.note || 'Example PURC residential benchmark tariff.')
+      elecBands.length === 1
+        ? el('div', { className: 'meter-metric', style: 'margin:4px 0 8px;' },
+            el('span', { className: 'meter-metric-val' }, gh(primaryRate)),
+            el('span', { className: 'meter-metric-unit' }, 'per kWh')
+          )
+        : el('div', { style: 'margin-bottom:10px;' },
+            elecBands.map((b) =>
+              el('div', { className: 'band-row' },
+                el('span', {}, `${b.band_from}–${b.band_to == null ? '∞' : b.band_to} kWh`),
+                el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(b.rate_ghs)}/kWh`)
+              )
+            )
+          ),
+      S.tariffs.note ? el('p', { className: 'mut', style: 'margin:0;' }, S.tariffs.note) : null
     ),
     el(
       'div',
@@ -1018,12 +1530,7 @@ function viewBuy() {
                   {
                     type: 'button',
                     className: 'btn btn-secondary btn-sm',
-                    onclick: async () => {
-                      await api(`/meters/${m.id}/pay-bill`, { method: 'POST' });
-                      await refreshWorkspace();
-                      toast(`Water bill marked paid for ${m.name}`);
-                      render();
-                    },
+                    onclick: () => openPayWaterModal(m),
                   },
                   'Mark paid'
                 )
@@ -1070,9 +1577,9 @@ function viewWater() {
                 errEl.textContent = '';
                 saveBtn.disabled = true;
                 try {
-                  await api(`/meters/${m.id}`, {
-                    method: 'PATCH',
-                    body: { used_this_month: parseFloat(usedInput.value) || 0 },
+                  await api(`/meters/${m.id}/readings`, {
+                    method: 'POST',
+                    body: { value: parseFloat(usedInput.value) || 0, note: 'Water reading update' },
                   });
                   await refreshWorkspace();
                   toast('Water reading updated');
@@ -1090,7 +1597,7 @@ function viewWater() {
                 el('span', { className: 'utility-mark water' }, icon('drop', 18)),
                 el('div', {},
                   el('h3', { className: 'panel-title' }, m.name),
-                  el('div', { className: 'meta-line' }, `${m.meter_no ? m.meter_no + ' · ' : ''}Usual ${m.monthly_use} m³/month · Due ${fdt(m.due_on)}`)
+                  el('div', { className: 'meta-line' }, `${m.meter_no ? m.meter_no + ' · ' : ''}Usual ${m.monthly_use} m³/month · Pace ${m.pace_m3 ?? m.monthly_use} m³ · Due ${fdt(m.due_on)}`)
                 )
               ),
               el('span', { className: `status-label status-${statusCls}` }, statusLabel)
@@ -1127,12 +1634,7 @@ function viewWater() {
                 el('button', {
                   type: 'button',
                   className: 'btn btn-secondary',
-                  onclick: async () => {
-                    await api(`/meters/${m.id}/pay-bill`, { method: 'POST' });
-                    await refreshWorkspace();
-                    toast('Bill marked as paid — new cycle started');
-                    render();
-                  },
+                  onclick: () => openPayWaterModal(m),
                 }, 'Mark paid')
               )
             ),
@@ -1145,13 +1647,16 @@ function viewWater() {
         { className: 'panel empty-box' },
         el('h3', {}, 'No water meters yet'),
         el('p', { className: 'mut', style: 'margin:0 0 16px;' }, 'Add a GWCL water meter to forecast tiered monthly bills.'),
-        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null) }, 'Add water meter')
+        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, 'water') }, 'Add water meter')
       );
 
   const tariffPanel = el(
     'aside',
     { className: 'panel anim-stagger', style: '--i:1' },
-    el('h3', { className: 'panel-title', style: 'margin-bottom:6px;' }, 'GWCL Tiered Tariffs'),
+    el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
+      el('h3', { className: 'panel-title' }, 'GWCL Tiered Tariffs'),
+      el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: openTariffModal }, 'Customize')
+    ),
     el('p', { className: 'mut', style: 'margin:0 0 14px;' }, 'Each band charges only the cubic metres used inside that tier.'),
     waterBands.map((b) =>
       el(
@@ -1170,11 +1675,12 @@ function viewWater() {
 }
 
 function downloadLedgerCsv(rows) {
-  const header = ['Date', 'Meter', 'Type', 'Units', 'Amount_GHS'];
+  const header = ['Date', 'Meter', 'Type', 'Units', 'Amount_GHS', 'Note'];
   const lines = [header.join(',')];
   for (const r of rows) {
     const safeName = `"${String(r.meter_name).replace(/"/g, '""')}"`;
-    lines.push([r.created_at.slice(0, 10), safeName, r.meter_type, r.units, r.amount_ghs].join(','));
+    const safeNote = `"${String(r.note || '').replace(/"/g, '""')}"`;
+    lines.push([r.created_at.slice(0, 10), safeName, r.meter_type, r.units, r.amount_ghs, safeNote].join(','));
   }
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -1190,11 +1696,14 @@ function downloadLedgerCsv(rows) {
 function viewUsage() {
   const sum = S.usageSummary || { this_month_ghs: 0, this_month_electricity_ghs: 0, this_month_water_ghs: 0, series: [] };
 
-  const filtered = S.purchases.filter((p) => {
+  const filterRows = () => S.purchases.filter((p) => {
     if (S.ledgerType !== 'all' && p.meter_type !== S.ledgerType) return false;
     if (S.ledgerSearch.trim()) {
       const q = S.ledgerSearch.trim().toLowerCase();
-      if (!p.meter_name.toLowerCase().includes(q) && !(p.meter_no || '').toLowerCase().includes(q)) return false;
+      const match = p.meter_name.toLowerCase().includes(q)
+        || (p.meter_no || '').toLowerCase().includes(q)
+        || (p.note || '').toLowerCase().includes(q);
+      if (!match) return false;
     }
     return true;
   });
@@ -1217,7 +1726,7 @@ function viewUsage() {
     type: 'search',
     className: 'input',
     style: 'max-width:260px;',
-    placeholder: 'Search meter name or ID...',
+    placeholder: 'Search meter or receipt note...',
     value: S.ledgerSearch,
     oninput: (e) => {
       S.ledgerSearch = e.target.value;
@@ -1229,14 +1738,7 @@ function viewUsage() {
   const countLabel = el('div', { className: 'mut' });
 
   function renderLedgerBody() {
-    const rows = S.purchases.filter((p) => {
-      if (S.ledgerType !== 'all' && p.meter_type !== S.ledgerType) return false;
-      if (S.ledgerSearch.trim()) {
-        const q = S.ledgerSearch.trim().toLowerCase();
-        if (!p.meter_name.toLowerCase().includes(q) && !(p.meter_no || '').toLowerCase().includes(q)) return false;
-      }
-      return true;
-    });
+    const rows = filterRows();
     countLabel.textContent = `${rows.length} transaction(s)`;
     if (!rows.length) {
       tbody.replaceChildren(
@@ -1252,7 +1754,10 @@ function viewUsage() {
           'tr',
           {},
           el('td', { className: 'mono' }, fdt(p.created_at)),
-          el('td', { style: 'font-weight:500;color:var(--ink);' }, p.meter_name),
+          el('td', {},
+            el('div', { style: 'font-weight:500;color:var(--ink);' }, p.meter_name),
+            p.note ? el('div', { className: 'mut' }, p.note) : null
+          ),
           el('td', {}, p.meter_type === 'electricity' ? 'Electricity' : 'Water'),
           el('td', { className: 'num mono' }, p.meter_type === 'electricity' ? `${r1(p.units)} kWh` : `${p.units} m³`),
           el('td', { className: 'num mono', style: 'font-weight:600;color:var(--ink);' }, gh(p.amount_ghs)),
@@ -1278,11 +1783,18 @@ function viewUsage() {
                     onclick: () => { S.confirmDeletePurchaseId = null; renderLedgerBody(); },
                   }, 'Cancel')
                 )
-              : el('button', {
-                  type: 'button',
-                  className: 'btn btn-ghost btn-sm',
-                  onclick: () => { S.confirmDeletePurchaseId = p.id; renderLedgerBody(); },
-                }, 'Remove')
+              : el('span', { style: 'display:inline-flex;gap:6px;' },
+                  el('button', {
+                    type: 'button',
+                    className: 'btn btn-secondary btn-sm',
+                    onclick: () => openEditPurchaseModal(p),
+                  }, 'Edit'),
+                  el('button', {
+                    type: 'button',
+                    className: 'btn btn-ghost btn-sm',
+                    onclick: () => { S.confirmDeletePurchaseId = p.id; renderLedgerBody(); },
+                  }, 'Remove')
+                )
           )
         );
       })
@@ -1319,7 +1831,7 @@ function viewUsage() {
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-sm',
-          onclick: () => downloadLedgerCsv(filtered),
+          onclick: () => downloadLedgerCsv(filterRows()),
         }, 'Download CSV')
       )
     ),
@@ -1351,8 +1863,10 @@ function viewUsage() {
 
 function viewSettings() {
   const a = S.alerts;
+  const isGuest = !S.user || S.user.is_guest;
   const alertErr = el('p', { className: 'err-text', role: 'alert' });
   const alertSubmit = el('button', { type: 'submit', className: 'btn' }, 'Save alert preferences');
+  const testFeedback = el('div', { className: 'mut', style: 'margin-top:10px;' });
 
   const alertForm = el(
     'form',
@@ -1403,9 +1917,8 @@ function viewSettings() {
         'select',
         { id: 's-ch', name: 'channel', className: 'select' },
         [
-          { v: 'sms', l: 'SMS (Ghana networks)' },
-          { v: 'app', l: 'In-app dashboard reminders only' },
-          { v: 'whatsapp', l: 'WhatsApp (coming soon)' },
+          { v: 'app', l: 'In-app dashboard reminders' },
+          { v: 'sms', l: isGuest ? 'SMS (create an account with phone number)' : 'SMS (Ghana networks)' },
         ].map((o) => el('option', { value: o.v, selected: a.channel === o.v }, o.l))
       )
     ),
@@ -1414,7 +1927,42 @@ function viewSettings() {
       'Enable automatic meter alerts'
     ),
     alertErr,
-    alertSubmit
+    el('div', { style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;' },
+      alertSubmit,
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary',
+        onclick: async () => {
+          alertErr.textContent = '';
+          testFeedback.textContent = '';
+          try {
+            const res = await api('/alerts/check', { method: 'POST' });
+            await refreshWorkspace();
+            testFeedback.textContent = res.message;
+            toast(res.dispatched > 0 ? 'Alerts dispatched' : 'Alerts checked');
+          } catch (err) {
+            alertErr.textContent = err.message;
+          }
+        },
+      }, 'Check alerts now'),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        onclick: async () => {
+          alertErr.textContent = '';
+          testFeedback.textContent = '';
+          try {
+            const res = await api('/alerts/test', { method: 'POST' });
+            await refreshWorkspace();
+            testFeedback.textContent = `Delivered to ${res.recipient}: ${res.message}`;
+            toast('Test alert dispatched');
+          } catch (err) {
+            alertErr.textContent = err.message;
+          }
+        },
+      }, 'Send test alert')
+    ),
+    testFeedback
   );
 
   const profileErr = el('p', { className: 'err-text', role: 'alert' });
@@ -1427,8 +1975,10 @@ function viewSettings() {
         profileErr.textContent = '';
         try {
           const fd = Object.fromEntries(new FormData(profileForm));
-          S.user = await api('/me', { method: 'PATCH', body: { name: fd.name } });
-          toast('Household name updated');
+          const body = { name: fd.name };
+          if (!isGuest && fd.phone) body.phone = fd.phone;
+          S.user = await api('/me', { method: 'PATCH', body });
+          toast('Profile updated');
           render();
         } catch (err) {
           profileErr.textContent = err.message;
@@ -1440,10 +1990,16 @@ function viewSettings() {
       el('label', { for: 'p-name' }, 'Household / account name'),
       el('input', { id: 'p-name', name: 'name', className: 'input', maxlength: 80, value: S.user ? S.user.name : '' })
     ),
+    !isGuest
+      ? el('div', { className: 'field' },
+          el('label', { for: 'p-phone' }, 'Phone number'),
+          el('input', { id: 'p-phone', name: 'phone', type: 'tel', className: 'input mono', value: S.user && S.user.phone ? S.user.phone : '' })
+        )
+      : null,
     el('div', { style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;' },
-      el('button', { type: 'submit', className: 'btn btn-secondary' }, 'Update name'),
+      el('button', { type: 'submit', className: 'btn btn-secondary' }, 'Save profile'),
       el('button', { type: 'button', className: 'btn btn-secondary', onclick: toggleTheme }, 'Switch Light / Dark theme'),
-      S.user && S.user.is_guest
+      isGuest
         ? el('button', {
             type: 'button',
             className: 'btn',
@@ -1453,6 +2009,44 @@ function viewSettings() {
     ),
     profileErr
   );
+
+  const pwErr = el('p', { className: 'err-text', role: 'alert' });
+  const passwordCard = !isGuest
+    ? el(
+        'form',
+        {
+          className: 'panel',
+          onsubmit: async (e) => {
+            e.preventDefault();
+            pwErr.textContent = '';
+            const fd = Object.fromEntries(new FormData(passwordCard));
+            try {
+              await api('/me/password', {
+                method: 'PATCH',
+                body: { current_password: fd.current_password, new_password: fd.new_password },
+              });
+              passwordCard.reset();
+              toast('Password updated');
+            } catch (err) {
+              pwErr.textContent = err.message;
+            }
+          },
+        },
+        el('h2', { className: 'panel-title', style: 'margin-bottom:14px;' }, 'Change password'),
+        el('div', { className: 'field-row' },
+          el('div', { className: 'field' },
+            el('label', { for: 'pw-cur' }, 'Current password'),
+            el('input', { id: 'pw-cur', name: 'current_password', type: 'password', className: 'input', required: true })
+          ),
+          el('div', { className: 'field' },
+            el('label', { for: 'pw-new' }, 'New password (min 8 chars)'),
+            el('input', { id: 'pw-new', name: 'new_password', type: 'password', minlength: 8, className: 'input', required: true })
+          )
+        ),
+        pwErr,
+        el('button', { type: 'submit', className: 'btn btn-secondary' }, 'Update password')
+      )
+    : null;
 
   const installCard = !S.isStandalone
     ? el(
@@ -1474,6 +2068,41 @@ function viewSettings() {
         }, icon('download', 16), el('span', {}, S.isIOS ? 'Add to Home Screen (iOS)' : 'Add to Home Screen'))
       )
     : null;
+
+  const alertLogCard = el(
+    'div',
+    { className: 'panel' },
+    el('div', { className: 'panel-head' },
+      el('h2', { className: 'panel-title' }, 'Alert log'),
+      el('div', { style: 'display:flex;gap:8px;' },
+        S.alertHistory.length
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              onclick: async () => {
+                await api('/alerts/history/read', { method: 'POST' });
+                await refreshWorkspace();
+                toast('Marked alerts read');
+                render();
+              },
+            }, 'Mark read')
+          : null,
+        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: openTariffModal }, 'Customize tariffs')
+      )
+    ),
+    S.alertHistory.length
+      ? el('div', { className: 'alert-list' },
+          S.alertHistory.slice(0, 6).map((n) =>
+            el('div', { className: 'alert-row' },
+              el('div', {},
+                el('div', { className: 'alert-title' }, `${n.channel.toUpperCase()} · ${fdt(n.created_at)}`),
+                el('div', { className: 'alert-msg' }, n.message)
+              )
+            )
+          )
+        )
+      : el('p', { className: 'mut', style: 'margin:0;' }, 'No alerts dispatched yet.')
+  );
 
   const metersList = el(
     'div',
@@ -1538,8 +2167,8 @@ function viewSettings() {
   return el(
     'div',
     { className: 'grid-2 anim-enter' },
-    el('div', { className: 'stack' }, alertForm, profileForm),
-    el('div', { className: 'stack' }, installCard, metersList)
+    el('div', { className: 'stack' }, alertForm, profileForm, passwordCard),
+    el('div', { className: 'stack' }, installCard, metersList, alertLogCard)
   );
 }
 
@@ -1584,12 +2213,12 @@ function renderAuthScreen() {
     isReg
       ? el('div', { className: 'field' },
           el('label', { for: 'a-name' }, 'Your name'),
-          el('input', { id: 'a-name', name: 'name', className: 'input', autocomplete: 'name', maxlength: 80, required: true, placeholder: 'Kwame Mensah' })
+          el('input', { id: 'a-name', name: 'name', className: 'input', autocomplete: 'name', maxlength: 80, required: true, placeholder: 'Your full or household name' })
         )
       : null,
     el('div', { className: 'field' },
       el('label', { for: 'a-phone' }, 'Phone number'),
-      el('input', { id: 'a-phone', name: 'phone', type: 'tel', inputmode: 'tel', autocomplete: 'tel', className: 'input', placeholder: '+233 24 000 0000', required: true })
+      el('input', { id: 'a-phone', name: 'phone', type: 'tel', inputmode: 'tel', autocomplete: 'tel', className: 'input', placeholder: '+233 XX XXX XXXX', required: true })
     ),
     el('div', { className: 'field' },
       el('label', { for: 'a-pass' }, 'Password'),
@@ -1619,7 +2248,7 @@ function renderAuthScreen() {
         }
       },
     },
-    'Skip sign up — view app as guest'
+    'Skip sign up — continue as guest'
   );
 
   return el(
@@ -1639,7 +2268,7 @@ function renderAuthScreen() {
           { className: 'auth-points' },
           el('div', { className: 'auth-point' }, el('strong', {}, 'Live kWh countdown'), ' — estimates days left based on your daily household usage.'),
           el('div', { className: 'auth-point' }, el('strong', {}, 'Tiered water calculator'), ' — breaks down GWCL charges band by band before the bill arrives.'),
-          el('div', { className: 'auth-point' }, el('strong', {}, 'No sign-up required to explore'), ' — preview the full workspace immediately as a guest.')
+          el('div', { className: 'auth-point' }, el('strong', {}, 'No sign-up required'), ' — add your real meters and track usage immediately as a guest.')
         )
       ),
       el('div', { className: 'mut' }, 'Built for households in Ghana · Values in GH₵')
@@ -1727,7 +2356,7 @@ function renderShell() {
         'div',
         { className: 'user-meta' },
         el('div', { className: 'user-name' }, S.user ? S.user.name : 'Guest Household'),
-        el('div', { className: 'user-sub' }, isGuest ? 'Guest preview' : (S.user.phone || 'Signed in'))
+        el('div', { className: 'user-sub' }, isGuest ? 'Guest session' : (S.user.phone || 'Signed in'))
       ),
       el(
         'div',
@@ -1743,7 +2372,8 @@ function renderShell() {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
-              onclick: () => {
+              onclick: async () => {
+                await api('/auth/logout', { method: 'POST', skipAuthReset: true }).catch(() => {});
                 authToken = null;
                 S.user = null;
                 S.authMode = 'login';
@@ -1807,8 +2437,8 @@ function renderShell() {
         'div',
         { className: 'guest-strip' },
         el('div', { className: 'guest-strip-text' },
-          el('strong', {}, 'Guest preview mode'),
-          ' — explore sample meters, edit readings, and test credit top-ups without signing up.'
+          el('strong', {}, 'Guest session'),
+          ' — add your meters and track top-ups right away, or create an account to save across devices and enable SMS alerts.'
         ),
         el(
           'div',
@@ -1926,7 +2556,7 @@ function dismissBootLoader() {
   initPWA();
   const startedAt = Date.now();
   try {
-    await startGuestSession();
+    await restoreOrStartGuestSession();
   } catch (err) {
     toast(err.message || 'Could not load workspace');
     S.screen = 'auth';

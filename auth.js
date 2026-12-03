@@ -14,9 +14,56 @@ const publicUser = (u) => ({
   is_guest: Boolean(u.is_guest),
 });
 
-function optionalUserId(req) {
+function parseCookieToken(req) {
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === 'kanea_sid') {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(req, res, token) {
+  const isHttps = req.secure || String(req.get('x-forwarded-proto') || '').includes('https');
+  const attrs = [
+    `kanea_sid=${encodeURIComponent(token)}`,
+    'Path=/',
+    'Max-Age=2592000',
+    'HttpOnly',
+  ];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const isHttps = req.secure || String(req.get('x-forwarded-proto') || '').includes('https');
+  const attrs = ['kanea_sid=', 'Path=/', 'Max-Age=0', 'HttpOnly'];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function extractToken(req) {
   const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (h.startsWith('Bearer ')) return { token: h.slice(7), viaCookie: false };
+  const c = parseCookieToken(req);
+  if (c) return { token: c, viaCookie: true };
+  return { token: null, viaCookie: false };
+}
+
+function optionalUserId(req) {
+  const { token } = extractToken(req);
   if (!token) return null;
   try {
     return jwt.verify(token, process.env.JWT_SECRET).id;
@@ -25,9 +72,20 @@ function optionalUserId(req) {
   }
 }
 
+router.get('/session', (req, res) => {
+  const uid = optionalUserId(req);
+  const u = uid ? db.users.findById(uid) : null;
+  if (!u) return res.status(401).json({ error: 'No active session' });
+  const token = sign(u.id);
+  setSessionCookie(req, res, token);
+  res.json({ token, user: publicUser(u) });
+});
+
 router.post('/guest', (req, res) => {
-  const guest = db.seedGuestWorkspace();
-  res.status(201).json({ token: sign(guest.id), user: publicUser(guest) });
+  const guest = db.createGuestUser();
+  const token = sign(guest.id);
+  setSessionCookie(req, res, token);
+  res.status(201).json({ token, user: publicUser(guest) });
 });
 
 router.post('/register', (req, res) => {
@@ -62,7 +120,9 @@ router.post('/register', (req, res) => {
     }
   }
 
-  res.status(201).json({ token: sign(user.id), user: publicUser(user) });
+  const token = sign(user.id);
+  setSessionCookie(req, res, token);
+  res.status(201).json({ token, user: publicUser(user) });
 });
 
 router.post('/login', (req, res) => {
@@ -71,13 +131,36 @@ router.post('/login', (req, res) => {
   if (!u || !u.password_hash || !bcrypt.compareSync(String(password || ''), u.password_hash)) {
     return res.status(401).json({ error: 'Wrong phone number or password' });
   }
-  res.json({ token: sign(u.id), user: publicUser(u) });
+  const token = sign(u.id);
+  setSessionCookie(req, res, token);
+  res.json({ token, user: publicUser(u) });
+});
+
+router.post('/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 function requireAuth(req, res, next) {
-  const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  const { token, viaCookie } = extractToken(req);
   if (!token) return res.status(401).json({ error: 'Please sign in' });
+
+  // CSRF check for cookie-only mutations
+  if (viaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const origin = req.get('origin');
+    const host = req.get('x-forwarded-host') || req.get('host');
+    const hasCustomHeader = Boolean(req.get('x-requested-with'));
+    let originOk = false;
+    if (origin && host) {
+      try {
+        originOk = new URL(origin).host === host;
+      } catch {}
+    }
+    if (!originOk && !hasCustomHeader) {
+      return res.status(403).json({ error: 'Request origin check failed' });
+    }
+  }
+
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET);
     const u = db.users.findById(payload.id);
@@ -90,4 +173,4 @@ function requireAuth(req, res, next) {
   }
 }
 
-module.exports = { router, requireAuth, publicUser };
+module.exports = { router, requireAuth, publicUser, optionalUserId, phoneRe, normPhone };
