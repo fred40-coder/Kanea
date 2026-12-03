@@ -1,7 +1,7 @@
 -- Kanea Supabase PostgreSQL Initial Schema & Row Level Security Policies
--- Apply via: supabase db push (or run in Supabase SQL Editor)
+-- Apply via: supabase db push (or run supabase/setup.sql in Supabase SQL Editor)
 
-create extension if not exists pgcrypto;
+create extension if not exists pgcrypto with schema extensions;
 
 -- 1. User profiles linked 1:1 with Supabase auth.users
 create table if not exists public.profiles (
@@ -109,7 +109,7 @@ begin
   insert into public.profiles (id, email, name, phone, firebase_uid, is_guest)
   values (
     new.id,
-    case when guest_flag then null else new.email end,
+    case when guest_flag or new.email is null then null else lower(new.email) end,
     left(resolved_name, 80),
     nullif(trim(new.raw_user_meta_data ->> 'phone'), ''),
     nullif(trim(new.raw_user_meta_data ->> 'firebase_uid'), ''),
@@ -217,3 +217,17 @@ create policy "alert_settings_all_own" on public.alert_settings
 drop policy if exists "notifications_all_own" on public.notifications;
 create policy "notifications_all_own" on public.notifications
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- Least-privilege table & sequence grants
+grant usage on schema public to anon, authenticated, service_role;
+grant select on public.tariffs to anon;
+grant select, insert, update, delete on
+  public.profiles,
+  public.meters,
+  public.readings,
+  public.purchases,
+  public.tariffs,
+  public.alert_settings,
+  public.notifications
+to authenticated, service_role;
+grant usage, select on all sequences in schema public to authenticated, service_role;

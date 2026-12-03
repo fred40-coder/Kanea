@@ -13,17 +13,16 @@ Track ECG prepaid electricity meters, forecast tiered GWCL water bills, and log 
 
 This repository includes the full Supabase database schema, Row Level Security (RLS) policies, seed tariffs, and TypeScript backend integration:
 
+- `supabase/setup.sql` — Complete all-in-one SQL script (schema, triggers, RLS, grants, and seed tariffs) for one-click execution in the Supabase SQL Editor
 - `supabase/config.toml` — Supabase CLI project configuration
-- `supabase/migrations/0001_initial_schema.sql` — Tables (`profiles`, `meters`, `readings`, `purchases`, `tariffs`, `alert_settings`, `notifications`), `auth.users` signup trigger, indexes, and RLS policies
+- `supabase/migrations/0001_initial_schema.sql` — Tables (`profiles`, `meters`, `readings`, `purchases`, `tariffs`, `alert_settings`, `notifications`), `auth.users` signup trigger, indexes, grants, and RLS policies
 - `supabase/seed.sql` — Default Ghana PURC electricity and GWCL water benchmark tariff bands
 - `src/lib/supabase.ts` & `src/db/supabase-repo.ts` — Supabase Auth and PostgreSQL repository adapter
 - `src/db/store.ts` — Unified persistence layer (uses Supabase automatically when `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are set)
 
 ### 1. Apply the Database Schema & Seed Data
 
-Using the Supabase SQL Editor, run:
-1. `supabase/migrations/0001_initial_schema.sql`
-2. `supabase/seed.sql`
+In your Supabase Dashboard **SQL Editor → New Query**, paste and run `supabase/setup.sql` (or run `supabase/migrations/0001_initial_schema.sql` followed by `supabase/seed.sql`).
 
 Or via the Supabase CLI:
 
