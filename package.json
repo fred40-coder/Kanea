@@ -4,19 +4,35 @@
   "description": "Track prepaid electricity and water bills in Ghana",
   "private": true,
   "scripts": {
-    "start": "node index.js",
-    "dev": "node --watch index.js",
-    "build": "node --check index.js && node --check db.js && node --check auth.js && node --check meters.js && node --check tariff.js && node --check alerts.js && node --check sms.js && node --check app.js && node --check sw.js",
-    "lint": "node --check index.js && node --check db.js && node --check auth.js && node --check meters.js && node --check tariff.js && node --check alerts.js && node --check sms.js && node --check app.js && node --check sw.js"
+    "start": "tsx server.ts",
+    "dev": "tsx --watch server.ts",
+    "build": "esbuild src/lib/firebase.ts --bundle --outfile=pwa/firebase-bridge.js --platform=browser --format=iife --minify && tsc --noEmit",
+    "lint": "tsc --noEmit && node --check app.js && node --check sw.js"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
+    "@types/pg": "^8.23.1",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.4.5",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "esbuild": "^0.28.2",
     "express": "^4.19.2",
     "express-rate-limit": "^7.4.0",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
-    "node-cron": "^3.0.3"
+    "node-cron": "^3.0.3",
+    "pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node-cron": "^3.0.11"
   }
 }

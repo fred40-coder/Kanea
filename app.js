@@ -173,18 +173,35 @@ const TAB_TITLES = {
   settings: 'Settings',
 };
 
-/* ---------- API Layer ---------- */
+/* ---------- API & Firebase Auth Layer ---------- */
+async function ensureFreshToken() {
+  const fb = window.KaneaFirebase;
+  if (fb && fb.auth && fb.auth.currentUser) {
+    authToken = await fb.getCurrentIdToken(false);
+  }
+  return authToken;
+}
+
 async function api(path, opt = {}) {
-  const res = await fetch('/api' + path, {
-    method: opt.method || 'GET',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'Kanea',
-      ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}),
-    },
-    body: opt.body ? JSON.stringify(opt.body) : undefined,
-  });
+  const token = opt.tokenOverride !== undefined ? opt.tokenOverride : await ensureFreshToken();
+  const doFetch = (tok) =>
+    fetch('/api' + path, {
+      method: opt.method || 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'Kanea',
+        ...(tok ? { Authorization: 'Bearer ' + tok } : {}),
+      },
+      body: opt.body ? JSON.stringify(opt.body) : undefined,
+    });
+
+  let res = await doFetch(token);
+  if (res.status === 401 && !opt.skipAuthReset && window.KaneaFirebase && window.KaneaFirebase.auth && window.KaneaFirebase.auth.currentUser) {
+    authToken = await window.KaneaFirebase.getCurrentIdToken(true);
+    if (authToken) res = await doFetch(authToken);
+  }
+
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && !opt.skipAuthReset) {
@@ -232,7 +249,7 @@ async function refreshWorkspace() {
 }
 
 async function startGuestSession() {
-  const res = await api('/auth/guest', { method: 'POST', skipAuthReset: true });
+  const res = await api('/auth/guest', { method: 'POST', skipAuthReset: true, tokenOverride: null });
   authToken = res.token;
   S.user = res.user;
   S.screen = 'app';
@@ -241,10 +258,49 @@ async function startGuestSession() {
   render();
 }
 
+async function signInWithGoogleFlow(keepGuestData = true) {
+  const fb = window.KaneaFirebase;
+  if (!fb) throw new Error('Authentication client is still loading. Please try again.');
+  const priorGuestToken = S.user && S.user.is_guest ? authToken : null;
+  const { token } = await fb.signInWithGoogle();
+  authToken = token;
+  if (keepGuestData && priorGuestToken) {
+    await api('/auth/claim-guest', {
+      method: 'POST',
+      body: { guest_token: priorGuestToken },
+      tokenOverride: token,
+    }).catch(() => {});
+  }
+  S.user = await api('/me', { tokenOverride: token });
+  S.screen = 'app';
+  S.tab = 'home';
+  await refreshWorkspace();
+  toast('Signed in with Google');
+  render();
+}
+
 async function restoreOrStartGuestSession() {
+  const fb = window.KaneaFirebase;
+  if (fb) {
+    const fbUser = await new Promise((resolve) => {
+      const unsub = fb.subscribeAuthState((u) => {
+        unsub();
+        resolve(u);
+      });
+    });
+    if (fbUser) {
+      authToken = await fbUser.getIdToken();
+      S.user = await api('/me', { tokenOverride: authToken, skipAuthReset: true });
+      S.screen = 'app';
+      await refreshWorkspace();
+      render();
+      return;
+    }
+  }
+
   try {
-    const restored = await api('/auth/session', { skipAuthReset: true });
-    authToken = restored.token;
+    const restored = await api('/auth/session', { skipAuthReset: true, tokenOverride: null });
+    authToken = restored.token || null;
     S.user = restored.user;
     S.screen = 'app';
     await refreshWorkspace();
@@ -1976,7 +2032,7 @@ function viewSettings() {
         try {
           const fd = Object.fromEntries(new FormData(profileForm));
           const body = { name: fd.name };
-          if (!isGuest && fd.phone) body.phone = fd.phone;
+          if (!isGuest) body.phone = fd.phone;
           S.user = await api('/me', { method: 'PATCH', body });
           toast('Profile updated');
           render();
@@ -1986,14 +2042,20 @@ function viewSettings() {
       },
     },
     el('h2', { className: 'panel-title', style: 'margin-bottom:14px;' }, 'Account & appearance'),
+    !isGuest && S.user && S.user.email
+      ? el('div', { className: 'field' },
+          el('label', {}, 'Signed-in Google email'),
+          el('div', { className: 'mut mono', style: 'padding:8px 0;' }, S.user.email)
+        )
+      : null,
     el('div', { className: 'field' },
       el('label', { for: 'p-name' }, 'Household / account name'),
       el('input', { id: 'p-name', name: 'name', className: 'input', maxlength: 80, value: S.user ? S.user.name : '' })
     ),
     !isGuest
       ? el('div', { className: 'field' },
-          el('label', { for: 'p-phone' }, 'Phone number'),
-          el('input', { id: 'p-phone', name: 'phone', type: 'tel', className: 'input mono', value: S.user && S.user.phone ? S.user.phone : '' })
+          el('label', { for: 'p-phone' }, 'Ghana phone number for SMS alerts (optional)'),
+          el('input', { id: 'p-phone', name: 'phone', type: 'tel', className: 'input mono', placeholder: '+233 XX XXX XXXX', value: S.user && S.user.phone ? S.user.phone : '' })
         )
       : null,
     el('div', { style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;' },
@@ -2003,50 +2065,12 @@ function viewSettings() {
         ? el('button', {
             type: 'button',
             className: 'btn',
-            onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
-          }, 'Save with an account')
+            onclick: () => { S.screen = 'auth'; render(); },
+          }, 'Sign in with Google')
         : null
     ),
     profileErr
   );
-
-  const pwErr = el('p', { className: 'err-text', role: 'alert' });
-  const passwordCard = !isGuest
-    ? el(
-        'form',
-        {
-          className: 'panel',
-          onsubmit: async (e) => {
-            e.preventDefault();
-            pwErr.textContent = '';
-            const fd = Object.fromEntries(new FormData(passwordCard));
-            try {
-              await api('/me/password', {
-                method: 'PATCH',
-                body: { current_password: fd.current_password, new_password: fd.new_password },
-              });
-              passwordCard.reset();
-              toast('Password updated');
-            } catch (err) {
-              pwErr.textContent = err.message;
-            }
-          },
-        },
-        el('h2', { className: 'panel-title', style: 'margin-bottom:14px;' }, 'Change password'),
-        el('div', { className: 'field-row' },
-          el('div', { className: 'field' },
-            el('label', { for: 'pw-cur' }, 'Current password'),
-            el('input', { id: 'pw-cur', name: 'current_password', type: 'password', className: 'input', required: true })
-          ),
-          el('div', { className: 'field' },
-            el('label', { for: 'pw-new' }, 'New password (min 8 chars)'),
-            el('input', { id: 'pw-new', name: 'new_password', type: 'password', minlength: 8, className: 'input', required: true })
-          )
-        ),
-        pwErr,
-        el('button', { type: 'submit', className: 'btn btn-secondary' }, 'Update password')
-      )
-    : null;
 
   const installCard = !S.isStandalone
     ? el(
@@ -2167,71 +2191,41 @@ function viewSettings() {
   return el(
     'div',
     { className: 'grid-2 anim-enter' },
-    el('div', { className: 'stack' }, alertForm, profileForm, passwordCard),
+    el('div', { className: 'stack' }, alertForm, profileForm),
     el('div', { className: 'stack' }, installCard, metersList, alertLogCard)
   );
 }
 
-/* ---------- Auth Screen (With Skip Sign Up) ---------- */
+/* ---------- Auth Screen (Google Sign-In + Skip Sign Up) ---------- */
 function renderAuthScreen() {
-  const isReg = S.authMode === 'register';
   const errEl = el('p', { className: 'err-text', role: 'alert' });
-  const submitBtn = el('button', { type: 'submit', className: 'btn btn-full' }, isReg ? 'Create account' : 'Sign in');
+  let keepGuestData = true;
 
-  const form = el(
-    'form',
+  const googleIcon = svgEl('svg', { width: 18, height: 18, viewBox: '0 0 24 24', 'aria-hidden': 'true' }, [
+    svgEl('path', { fill: '#4285F4', d: 'M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.5c-.3 1.5-1.1 2.8-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.7z' }),
+    svgEl('path', { fill: '#34A853', d: 'M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.1 0-5.8-2.1-6.7-5H1.3v3.1C3.3 21.3 7.3 24 12 24z' }),
+    svgEl('path', { fill: '#FBBC05', d: 'M5.3 14.3c-.2-.7-.4-1.5-.4-2.3s.1-1.6.4-2.3V6.6H1.3C.5 8.2 0 10.1 0 12s.5 3.8 1.3 5.4l4-3.1z' }),
+    svgEl('path', { fill: '#EA4335', d: 'M12 4.8c1.8 0 3.4.6 4.6 1.8l3.5-3.5C18 1.1 15.2 0 12 0 7.3 0 3.3 2.7 1.3 6.6l4 3.1c.9-2.9 3.6-4.9 6.7-4.9z' }),
+  ]);
+
+  const googleBtn = el(
+    'button',
     {
-      onsubmit: async (e) => {
-        e.preventDefault();
+      type: 'button',
+      className: 'btn btn-full',
+      onclick: async () => {
         errEl.textContent = '';
-        submitBtn.disabled = true;
-        const fd = Object.fromEntries(new FormData(form));
+        googleBtn.disabled = true;
         try {
-          const payload = isReg
-            ? {
-                name: fd.name,
-                phone: fd.phone,
-                password: fd.password,
-                keep_guest_data: Boolean(form.querySelector('[name="keep_guest_data"]') && form.querySelector('[name="keep_guest_data"]').checked),
-              }
-            : { phone: fd.phone, password: fd.password };
-
-          const r = await api('/auth/' + (isReg ? 'register' : 'login'), { method: 'POST', body: payload });
-          authToken = r.token;
-          S.user = r.user;
-          S.screen = 'app';
-          S.tab = 'home';
-          await refreshWorkspace();
-          toast(isReg ? 'Account created' : 'Signed in');
-          render();
+          await signInWithGoogleFlow(keepGuestData);
         } catch (err) {
-          errEl.textContent = err.message;
-          submitBtn.disabled = false;
+          errEl.textContent = err.message || 'Google Sign-In was cancelled or blocked.';
+          googleBtn.disabled = false;
         }
       },
     },
-    isReg
-      ? el('div', { className: 'field' },
-          el('label', { for: 'a-name' }, 'Your name'),
-          el('input', { id: 'a-name', name: 'name', className: 'input', autocomplete: 'name', maxlength: 80, required: true, placeholder: 'Your full or household name' })
-        )
-      : null,
-    el('div', { className: 'field' },
-      el('label', { for: 'a-phone' }, 'Phone number'),
-      el('input', { id: 'a-phone', name: 'phone', type: 'tel', inputmode: 'tel', autocomplete: 'tel', className: 'input', placeholder: '+233 XX XXX XXXX', required: true })
-    ),
-    el('div', { className: 'field' },
-      el('label', { for: 'a-pass' }, 'Password'),
-      el('input', { id: 'a-pass', name: 'password', type: 'password', minlength: 8, autocomplete: isReg ? 'new-password' : 'current-password', className: 'input', required: true })
-    ),
-    isReg && S.user && S.user.is_guest
-      ? el('label', { className: 'check-row', style: 'margin-bottom:8px;' },
-          el('input', { type: 'checkbox', name: 'keep_guest_data', checked: true }),
-          'Keep my current guest meters and history'
-        )
-      : null,
-    errEl,
-    submitBtn
+    googleIcon,
+    el('span', {}, 'Continue with Google')
   );
 
   const skipBtn = el(
@@ -2268,7 +2262,7 @@ function renderAuthScreen() {
           { className: 'auth-points' },
           el('div', { className: 'auth-point' }, el('strong', {}, 'Live kWh countdown'), ' — estimates days left based on your daily household usage.'),
           el('div', { className: 'auth-point' }, el('strong', {}, 'Tiered water calculator'), ' — breaks down GWCL charges band by band before the bill arrives.'),
-          el('div', { className: 'auth-point' }, el('strong', {}, 'No sign-up required'), ' — add your real meters and track usage immediately as a guest.')
+          el('div', { className: 'auth-point' }, el('strong', {}, 'Cloud-backed accounts'), ' — sign in with Google to save your meters across devices, or skip and track as a guest.')
         )
       ),
       el('div', { className: 'mut' }, 'Built for households in Ghana · Values in GH₵')
@@ -2281,21 +2275,23 @@ function renderAuthScreen() {
         { className: 'auth-card' },
         el('div', { style: 'display:flex;align-items:center;gap:12px;margin-bottom:14px;' },
           brandLogo('logo-md'),
-          el('h2', { style: 'margin:0;' }, isReg ? 'Create your account' : 'Sign in to Kanea')
+          el('h2', { style: 'margin:0;' }, 'Sign in to Kanea')
         ),
-        el('p', { className: 'mut', style: 'margin:0 0 20px;' }, isReg ? 'Save your meters and receive SMS low-credit alerts.' : 'Access your saved household meters and purchase history.'),
-        form,
+        el('p', { className: 'mut', style: 'margin:0 0 20px;' }, 'Sign in with your Google account to save meters, purchase history, and tariff settings permanently.'),
+        S.user && S.user.is_guest
+          ? el('label', { className: 'check-row', style: 'margin-bottom:12px;' },
+              el('input', {
+                type: 'checkbox',
+                checked: true,
+                onchange: (e) => { keepGuestData = e.target.checked; },
+              }),
+              'Keep my current guest meters and history'
+            )
+          : null,
+        errEl,
+        googleBtn,
         el('div', { className: 'auth-divider' }, 'or'),
-        skipBtn,
-        el(
-          'div',
-          { style: 'margin-top:16px;text-align:center;' },
-          el('button', {
-            type: 'button',
-            className: 'btn btn-ghost btn-sm',
-            onclick: () => { S.authMode = isReg ? 'login' : 'register'; render(); },
-          }, isReg ? 'Already have an account? Sign in' : 'New to Kanea? Create an account')
-        )
+        skipBtn
       )
     )
   );
@@ -2356,7 +2352,7 @@ function renderShell() {
         'div',
         { className: 'user-meta' },
         el('div', { className: 'user-name' }, S.user ? S.user.name : 'Guest Household'),
-        el('div', { className: 'user-sub' }, isGuest ? 'Guest session' : (S.user.phone || 'Signed in'))
+        el('div', { className: 'user-sub' }, isGuest ? 'Guest session' : (S.user.email || S.user.phone || 'Signed in'))
       ),
       el(
         'div',
@@ -2366,17 +2362,19 @@ function renderShell() {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
-              onclick: () => { S.authMode = 'login'; S.screen = 'auth'; render(); },
+              onclick: () => { S.screen = 'auth'; render(); },
             }, 'Sign in')
           : el('button', {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
               onclick: async () => {
+                if (window.KaneaFirebase) {
+                  await window.KaneaFirebase.signOutFirebase().catch(() => {});
+                }
                 await api('/auth/logout', { method: 'POST', skipAuthReset: true }).catch(() => {});
                 authToken = null;
                 S.user = null;
-                S.authMode = 'login';
                 S.screen = 'auth';
                 render();
               },
@@ -2438,21 +2436,16 @@ function renderShell() {
         { className: 'guest-strip' },
         el('div', { className: 'guest-strip-text' },
           el('strong', {}, 'Guest session'),
-          ' — add your meters and track top-ups right away, or create an account to save across devices and enable SMS alerts.'
+          ' — add your meters and track top-ups right away, or sign in with Google to save across devices and enable SMS alerts.'
         ),
         el(
           'div',
           { style: 'display:flex;gap:8px;flex-shrink:0;' },
           el('button', {
             type: 'button',
-            className: 'btn btn-secondary btn-sm',
-            onclick: () => { S.authMode = 'login'; S.screen = 'auth'; render(); },
-          }, 'Sign in'),
-          el('button', {
-            type: 'button',
             className: 'btn btn-sm',
-            onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
-          }, 'Create account')
+            onclick: () => { S.screen = 'auth'; render(); },
+          }, 'Sign in / Save account')
         )
       )
     : null;

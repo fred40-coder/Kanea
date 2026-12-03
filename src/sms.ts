@@ -1,4 +1,4 @@
-module.exports = async function sendSms(to, message) {
+export default async function sendSms(to: string, message: string): Promise<void> {
   const key = process.env.SMS_API_KEY;
   if (!key) {
     throw new Error('SMS_API_KEY is not configured on the server');
@@ -14,4 +14,4 @@ module.exports = async function sendSms(to, message) {
     }),
   });
   if (!res.ok) throw new Error('SMS provider returned ' + res.status);
-};
+}

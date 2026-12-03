@@ -1,8 +1,9 @@
-const CACHE_NAME = 'kanea-shell-v4';
+const CACHE_NAME = 'kanea-shell-v5';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
   '/style.css',
+  '/firebase-bridge.js',
   '/app.js',
   '/manifest.webmanifest',
   '/icon.svg',

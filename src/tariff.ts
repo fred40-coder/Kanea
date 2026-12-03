@@ -1,8 +1,9 @@
-const db = require('./db');
+import { repo, type TariffBandView } from './db/repository.ts';
 
-const bands = (type, userId = null) => db.tariffs.listByType(type, userId);
+export const bands = (type: string, userId: number | null = null) =>
+  repo.tariffs.listByType(type, userId);
 
-function tieredCharge(units, list) {
+function tieredCharge(units: number, list: TariffBandView[]): number {
   let total = 0;
   for (const b of list) {
     const hi = b.band_to == null ? Infinity : b.band_to;
@@ -13,8 +14,8 @@ function tieredCharge(units, list) {
   return total;
 }
 
-function elecUnitsFromAmount(amountGhs, userId = null) {
-  const list = bands('electricity', userId);
+export async function elecUnitsFromAmount(amountGhs: number, userId: number | null = null): Promise<number> {
+  const list = await bands('electricity', userId);
   if (!list.length) return 0;
   let remainingCost = Number(amountGhs) || 0;
   let totalUnits = 0;
@@ -33,16 +34,17 @@ function elecUnitsFromAmount(amountGhs, userId = null) {
   return totalUnits;
 }
 
-function elecCostFromUnits(units, userId = null) {
-  return tieredCharge(Number(units) || 0, bands('electricity', userId));
+export async function elecCostFromUnits(units: number, userId: number | null = null): Promise<number> {
+  return tieredCharge(Number(units) || 0, await bands('electricity', userId));
 }
 
-function waterBill(m3, userId = null) {
-  return tieredCharge(Number(m3) || 0, bands('water', userId));
+export async function waterBill(m3: number, userId: number | null = null): Promise<number> {
+  return tieredCharge(Number(m3) || 0, await bands('water', userId));
 }
 
-function waterBreakdown(m3, userId = null) {
-  return bands('water', userId).map((b) => {
+export async function waterBreakdown(m3: number, userId: number | null = null) {
+  const list = await bands('water', userId);
+  return list.map((b) => {
     const hi = b.band_to == null ? Infinity : b.band_to;
     const usedInBand = m3 > b.band_from ? Math.min(m3, hi) - b.band_from : 0;
     return {
@@ -55,11 +57,3 @@ function waterBreakdown(m3, userId = null) {
     };
   });
 }
-
-module.exports = {
-  bands,
-  elecUnitsFromAmount,
-  elecCostFromUnits,
-  waterBill,
-  waterBreakdown,
-};
