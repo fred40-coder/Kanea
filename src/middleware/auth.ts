@@ -259,7 +259,12 @@ export const authRouter = express.Router();
 authRouter.get('/session', async (req: Request, res: Response) => {
   try {
     const resolved = await resolveUserFromRequest(req);
-    if (!resolved.user) return res.status(401).json({ error: 'No active session' });
+    if (!resolved.user) {
+      if (req.query.optional === '1') {
+        return res.json({ user: null, token: null });
+      }
+      return res.status(401).json({ error: 'No active session' });
+    }
 
     const { user, token } = resolved;
     const sessionToken =

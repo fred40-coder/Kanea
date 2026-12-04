@@ -51,6 +51,7 @@ const ICON_PATHS = {
   sun: ['M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z', 'M12 2v2', 'M12 20v2', 'M4.9 4.9l1.4 1.4', 'M17.7 17.7l1.4 1.4', 'M2 12h2', 'M20 12h2', 'M4.9 19.1l1.4-1.4', 'M17.7 6.3l1.4-1.4'],
   close: ['M6 6l12 12', 'M18 6L6 18'],
   download: ['M12 3v12', 'M7 10l5 5 5-5', 'M4 19h16'],
+  calendar: ['M3 6h18v15H3z', 'M3 10h18', 'M8 3v4', 'M16 3v4'],
 };
 
 function icon(name, size = 18) {
@@ -102,9 +103,16 @@ const S = {
   alertHistory: [],
   usageSummary: null,
   purchases: [],
+  buyUtility: 'electricity',
   buyMode: 'c',
   buyMeterId: null,
   buyValue: '',
+  forecastUtility: 'electricity',
+  forecastMeterId: null,
+  forecastMode: 'c',
+  forecastValue: '50',
+  forecastDailyRate: '',
+  forecastStartDate: new Date().toISOString().slice(0, 10),
   ledgerType: 'all',
   ledgerSearch: '',
   confirmDeleteMeterId: null,
@@ -123,12 +131,16 @@ const fdt = (v) => {
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? '—' : `${DN[d.getDay()]} ${d.getDate()} ${MN[d.getMonth()]}`;
 };
+const fdtFull = (v) => {
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? '—' : `${DN[d.getDay()]} ${d.getDate()} ${MN[d.getMonth()]} ${d.getFullYear()}`;
+};
 const gh = (n) => 'GH₵ ' + Number(n || 0).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const r1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-function calcElecUnitsFromAmount(amountGhs) {
-  const list = S.tariffs.electricity || [];
-  if (!list.length) return 0;
+function calcUnitsFromAmount(amountGhs, list) {
+  if (!list || !list.length) return 0;
   let remainingCost = Number(amountGhs) || 0;
   let totalUnits = 0;
   for (const b of list) {
@@ -146,17 +158,51 @@ function calcElecUnitsFromAmount(amountGhs) {
   return totalUnits;
 }
 
-function calcElecCostFromUnits(units) {
-  const list = S.tariffs.electricity || [];
+function calcCostFromUnits(units, list) {
   const u = Number(units) || 0;
   let total = 0;
-  for (const b of list) {
+  for (const b of list || []) {
     const hi = b.band_to == null ? Infinity : b.band_to;
     if (u > b.band_from) {
       total += (Math.min(u, hi) - b.band_from) * b.rate_ghs;
     }
   }
   return total;
+}
+
+const calcElecUnitsFromAmount = (amountGhs) => calcUnitsFromAmount(amountGhs, S.tariffs.electricity || []);
+const calcElecCostFromUnits = (units) => calcCostFromUnits(units, S.tariffs.electricity || []);
+const calcWaterUnitsFromAmount = (amountGhs) => calcUnitsFromAmount(amountGhs, S.tariffs.water || []);
+const calcWaterCostFromUnits = (m3) => calcCostFromUnits(m3, S.tariffs.water || []);
+
+function getMeterDailyRate(m) {
+  if (!m) return 0;
+  if (m.type === 'electricity') return Math.max(0.05, Number(m.daily_use) || 1);
+  if (Number(m.water_daily_m3) > 0) return Number(m.water_daily_m3);
+  return Math.max(0.02, (Number(m.monthly_use) || 1) / 30);
+}
+
+function calcPurchaseFinishDates({ currentBalance = 0, addedUnits = 0, dailyRate = 1, purchasedAt }) {
+  const safeDaily = Math.max(0.02, Number(dailyRate) || 0.02);
+  const safeBal = Math.max(0, Number(currentBalance) || 0);
+  const safeAdded = Math.max(0, Number(addedUnits) || 0);
+  const startMs = purchasedAt ? Date.parse(`${purchasedAt}T12:00:00`) : Date.now();
+  const baseMs = Number.isNaN(startMs) ? Date.now() : startMs;
+  const nowMs = Date.now();
+
+  const addedDays = r1(safeAdded / safeDaily);
+  const existingDays = r1(safeBal / safeDaily);
+  const newBalance = r2(safeBal + safeAdded);
+  const totalDays = r1(newBalance / safeDaily);
+
+  return {
+    addedDays,
+    existingDays,
+    newBalance,
+    totalDays,
+    purchaseFinishOn: new Date(baseMs + (safeAdded / safeDaily) * 864e5).toISOString(),
+    meterFinishOn: new Date(Math.max(nowMs, baseMs) + (newBalance / safeDaily) * 864e5).toISOString(),
+  };
 }
 
 const STATUS_LABELS = {
@@ -168,6 +214,7 @@ const STATUS_CLS = { green: 'g', amber: 'a', red: 'r' };
 const TAB_TITLES = {
   home: 'Overview',
   buy: 'Buy Credit',
+  forecast: 'Finish Dates',
   water: 'Water & Tariffs',
   usage: 'Usage & Ledger',
   settings: 'Settings',
@@ -364,16 +411,19 @@ async function restoreOrStartGuestSession() {
   }
 
   try {
-    const restored = await api('/auth/session', { skipAuthReset: true, tokenOverride: null });
-    authToken = restored.token || null;
-    S.user = restored.user;
-    S.screen = 'app';
-    await refreshWorkspace();
-    render();
-    return;
+    const restored = await api('/auth/session?optional=1', { skipAuthReset: true, tokenOverride: null });
+    if (restored && restored.user) {
+      authToken = restored.token || null;
+      S.user = restored.user;
+      S.screen = 'app';
+      await refreshWorkspace();
+      render();
+      return;
+    }
   } catch {
-    await startGuestSession();
+    // Fall through to guest session
   }
+  await startGuestSession();
 }
 
 /* ---------- Theme ---------- */
@@ -794,7 +844,7 @@ async function openMeterDetailModal(m) {
       readingsBox.replaceChildren(el('p', { className: 'mut', style: 'margin:0;' }, 'No logged readings yet.'));
     } else {
       readingsBox.replaceChildren(
-        list.slice(0, 8).map((r) =>
+        ...list.slice(0, 8).map((r) =>
           el('div', { className: 'alert-row' },
             el('div', {},
               el('div', { className: 'alert-title' }, fdt(r.created_at)),
@@ -1122,6 +1172,14 @@ function renderMeterCard(m, index = 0) {
   if (m.meter_no) metaParts.push(m.meter_no);
   metaParts.push(isElec ? `${m.daily_use} kWh/day` : `${m.used_m3} / ${m.monthly_use} m³`);
 
+  const detailText = isElec
+    ? (m.days_left < 1
+        ? `Under 1 day left · Finishes ${fdtFull(m.runs_out_on)}`
+        : `About ${r1(m.days_left)} days left · Finishes ${fdtFull(m.runs_out_on)}`)
+    : m.water_balance_m3 > 0
+      ? `Water credit ${m.water_balance_m3} m³ (~${m.water_days_left}d) · Finishes ${fdtFull(m.water_runs_out_on)} · Bill due ${fdt(m.due_on)}`
+      : `Projected bill ${gh(m.estimated_bill)} · Due ${fdt(m.due_on)} (${m.days_to_due} days)`;
+
   return el(
     'article',
     { className: 'panel panel-interactive anim-stagger', style: `--i:${index}` },
@@ -1144,23 +1202,15 @@ function renderMeterCard(m, index = 0) {
     el(
       'div',
       { className: 'meter-metric' },
-      el('span', { className: 'meter-metric-val' }, isElec ? String(m.balance_kwh) : gh(m.bill_so_far)),
-      el('span', { className: 'meter-metric-unit' }, isElec ? 'kWh left' : 'billed so far')
+      el('span', { className: 'meter-metric-val' }, isElec ? String(m.balance_kwh) : (m.water_balance_m3 > 0 ? `${m.water_balance_m3} m³` : gh(m.bill_so_far))),
+      el('span', { className: 'meter-metric-unit' }, isElec ? 'kWh left' : (m.water_balance_m3 > 0 ? `credit left · Bill ${gh(m.bill_so_far)}` : 'billed so far'))
     ),
     el(
       'div',
       { className: 'track' },
       el('div', { className: `track-fill ${statusCls}`, style: `width:${pct}%` })
     ),
-    el(
-      'div',
-      { className: 'meter-detail' },
-      isElec
-        ? (m.days_left < 1
-            ? `Under 1 day left · Runs out ${fdt(m.runs_out_on)}`
-            : `About ${r1(m.days_left)} days left · Runs out ${fdt(m.runs_out_on)}`)
-        : `Projected bill ${gh(m.estimated_bill)} · Due ${fdt(m.due_on)} (${m.days_to_due} days)`
-    ),
+    el('div', { className: 'meter-detail' }, detailText),
     el(
       'div',
       { className: 'meter-foot' },
@@ -1174,16 +1224,13 @@ function renderMeterCard(m, index = 0) {
           type: 'button',
           className: 'btn btn-sm',
           onclick: () => {
-            if (isElec) {
-              S.buyMeterId = m.id;
-              S.tab = 'buy';
-            } else {
-              S.tab = 'water';
-            }
+            S.buyUtility = m.type;
+            S.buyMeterId = m.id;
+            S.tab = 'buy';
             render();
           },
         },
-        isElec ? 'Top up credit' : 'Update reading'
+        isElec ? 'Top up credit' : 'Buy water'
       )
     )
   );
@@ -1431,25 +1478,77 @@ function viewOverview() {
   );
 }
 
-function viewBuy() {
-  const elecMeters = S.meters.filter((m) => m.type === 'electricity');
-  const waterMeters = S.meters.filter((m) => m.type === 'water');
-  const elecBands = S.tariffs.electricity || [];
-  const primaryRate = elecBands[0] ? elecBands[0].rate_ghs : 0;
-  const isKwh = S.buyMode === 'k';
+function renderFinishPreviewBox({ utility, meter, units, cost, purchasedAt, customDailyRate }) {
+  const isElec = utility === 'electricity';
+  const unitLabel = isElec ? 'kWh' : 'm³';
+  const currentBal = meter ? (isElec ? meter.balance_kwh : (meter.water_balance_m3 || 0)) : 0;
+  const dailyRate = customDailyRate > 0 ? customDailyRate : (meter ? getMeterDailyRate(meter) : (isElec ? 5 : 0.3));
 
-  const selectedMeter = elecMeters.find((m) => String(m.id) === String(S.buyMeterId)) || elecMeters[0] || null;
+  const fc = calcPurchaseFinishDates({
+    currentBalance: currentBal,
+    addedUnits: units,
+    dailyRate,
+    purchasedAt,
+  });
+
+  const totalSpan = Math.max(0.1, fc.existingDays + fc.addedDays);
+  const existingPct = Math.round((fc.existingDays / totalSpan) * 100);
+  const addedPct = 100 - existingPct;
+
+  return [
+    el('div', { className: 'mut' }, 'Purchase & Finish Date Forecast'),
+    el('div', { className: 'meter-metric', style: 'margin:6px 0 8px;' },
+      el('span', { className: 'meter-metric-val' }, `${isElec ? r1(units) : r2(units)} ${unitLabel}`),
+      el('span', { className: 'meter-metric-unit' }, `for ${gh(cost)} · ${r2(dailyRate)} ${unitLabel}/day`)
+    ),
+    el('div', { className: 'finish-date-grid' },
+      el('div', {},
+        el('div', { className: 'finish-date-label' }, 'This purchase finishes on'),
+        el('div', { className: 'finish-date-value' }, fdtFull(fc.purchaseFinishOn)),
+        el('div', { className: 'finish-date-sub' }, `Lasts ~${fc.addedDays} day(s) from purchase date`)
+      ),
+      el('div', {},
+        el('div', { className: 'finish-date-label' }, meter ? 'Combined meter finish date' : 'Estimated finish date'),
+        el('div', { className: 'finish-date-value' }, fdtFull(fc.meterFinishOn)),
+        el('div', { className: 'finish-date-sub' }, meter
+          ? `New balance ${isElec ? r1(fc.newBalance) : r2(fc.newBalance)} ${unitLabel} (~${fc.totalDays} days)`
+          : `At ${r2(dailyRate)} ${unitLabel}/day`)
+      )
+    ),
+    el('div', { className: 'finish-timeline' },
+      el('div', { className: 'finish-timeline-track' },
+        existingPct > 0 ? el('div', { className: 'finish-timeline-existing', style: `width:${existingPct}%` }) : null,
+        el('div', { className: `finish-timeline-added ${isElec ? '' : 'water'}`, style: `width:${addedPct}%` })
+      ),
+      el('div', { className: 'finish-timeline-labels' },
+        el('span', {}, `Start: ${fdt(purchasedAt ? `${purchasedAt}T12:00:00` : Date.now())}`),
+        meter && currentBal > 0 ? el('span', {}, `Existing: +${fc.existingDays}d`) : null,
+        el('span', {}, `Finish: ${fdtFull(fc.meterFinishOn)}`)
+      )
+    ),
+  ];
+}
+
+function viewBuy() {
+  const isElec = S.buyUtility === 'electricity';
+  const unitLabel = isElec ? 'kWh' : 'm³';
+  const metersForUtility = S.meters.filter((m) => m.type === S.buyUtility);
+  const activeBands = isElec ? (S.tariffs.electricity || []) : (S.tariffs.water || []);
+  const primaryRate = activeBands[0] ? activeBands[0].rate_ghs : 0;
+  const isUnitsMode = S.buyMode === 'k';
+
+  const selectedMeter = metersForUtility.find((m) => String(m.id) === String(S.buyMeterId)) || metersForUtility[0] || null;
   if (selectedMeter) S.buyMeterId = selectedMeter.id;
 
-  const previewEl = el('div', { className: 'panel', style: 'background:var(--surface-alt);' });
+  const previewEl = el('div', { className: 'calc-summary' });
   const errEl = el('p', { className: 'err-text', role: 'alert' });
   const amtInput = el('input', {
     id: 'buy-amt',
     type: 'number',
-    step: '0.01',
+    step: isElec ? '0.1' : '0.01',
     min: '0.1',
     className: 'input input-lg',
-    placeholder: isKwh ? '0.0 kWh' : '0.00 GH₵',
+    placeholder: isUnitsMode ? `0.0 ${unitLabel}` : '0.00 GH₵',
     value: S.buyValue,
     required: true,
   });
@@ -1465,48 +1564,58 @@ function viewBuy() {
     name: 'note',
     className: 'input',
     maxlength: 100,
-    placeholder: 'Optional vendor or STS token reference',
+    placeholder: isElec ? 'Optional vendor or STS token reference' : 'Optional water vendor, tanker, or receipt note',
   });
 
   function updateCalc() {
     const val = parseFloat(amtInput.value) || 0;
     S.buyValue = amtInput.value;
-    if (val <= 0 || !elecBands.length) {
+    if (val <= 0 || !activeBands.length) {
       previewEl.replaceChildren(
-        el('div', { className: 'mut' }, 'Enter an amount or tap a quick value above to calculate kWh units and updated meter days.')
+        el('div', { className: 'mut' }, `Enter an amount or tap a quick value above to calculate ${unitLabel} units and see the exact date your ${isElec ? 'electricity' : 'water'} will finish.`)
       );
       return;
     }
 
-    const m = elecMeters.find((x) => String(x.id) === String(S.buyMeterId));
-    const kwh = isKwh ? val : calcElecUnitsFromAmount(val);
-    const cost = isKwh ? calcElecCostFromUnits(val) : val;
-    const newBal = (m ? m.balance_kwh : 0) + kwh;
-
-    let forecastLine = `New balance ${r1(newBal)} kWh`;
-    if (m && m.daily_use > 0) {
-      const extraDays = Math.round(kwh / m.daily_use);
-      const runOut = new Date(Date.now() + (newBal / m.daily_use) * 864e5);
-      forecastLine = `Adds ~${extraDays} day(s) · New balance ${r1(newBal)} kWh · Runs out around ${fdt(runOut)}`;
-    }
+    const m = metersForUtility.find((x) => String(x.id) === String(S.buyMeterId)) || null;
+    const units = isUnitsMode
+      ? val
+      : (isElec ? calcElecUnitsFromAmount(val) : calcWaterUnitsFromAmount(val));
+    const cost = isUnitsMode
+      ? (isElec ? calcElecCostFromUnits(val) : calcWaterCostFromUnits(val))
+      : val;
 
     previewEl.replaceChildren(
-      el('div', { className: 'mut' }, 'Purchase calculation'),
-      el('div', { className: 'meter-metric', style: 'margin:6px 0 8px;' },
-        el('span', { className: 'meter-metric-val' }, `${r1(kwh)} kWh`),
-        el('span', { className: 'meter-metric-unit' }, `for ${gh(cost)}`)
-      ),
-      el('div', { className: 'meter-detail' }, forecastLine),
-      el('div', { className: 'mut', style: 'margin-top:10px;' }, `Calculated using your active ${elecBands.length > 1 ? 'tiered electricity bands' : `${gh(primaryRate)} / kWh rate`}.`)
+      ...renderFinishPreviewBox({
+        utility: S.buyUtility,
+        meter: m,
+        units,
+        cost,
+        purchasedAt: dateInput.value,
+      })
     );
   }
 
   amtInput.addEventListener('input', updateCalc);
+  dateInput.addEventListener('input', updateCalc);
   updateCalc();
 
-  const submitBtn = el('button', { type: 'submit', className: 'btn btn-full' }, 'Record electricity purchase');
+  const submitBtn = el('button', { type: 'submit', className: 'btn btn-full' }, isElec ? 'Record electricity purchase' : 'Record water purchase');
 
-  const buyForm = elecMeters.length
+  const utilityTabs = el('div', { className: 'seg', style: 'margin-bottom:16px;' },
+    el('button', {
+      type: 'button',
+      className: isElec ? 'on' : '',
+      onclick: () => { S.buyUtility = 'electricity'; S.buyMeterId = null; S.buyValue = ''; render(); },
+    }, 'Electricity (ECG)'),
+    el('button', {
+      type: 'button',
+      className: !isElec ? 'on' : '',
+      onclick: () => { S.buyUtility = 'water'; S.buyMeterId = null; S.buyValue = ''; render(); },
+    }, 'Water (GWCL / Prepaid)')
+  );
+
+  const buyForm = metersForUtility.length
     ? el(
         'form',
         {
@@ -1518,15 +1627,16 @@ function viewBuy() {
             try {
               const val = parseFloat(amtInput.value) || 0;
               const body = {
-                ...(isKwh ? { units: val } : { amount_ghs: val }),
+                ...(isUnitsMode ? { units: val } : { amount_ghs: val }),
                 note: noteInput.value.trim() || undefined,
                 purchased_at: dateInput.value ? `${dateInput.value}T12:00:00.000Z` : undefined,
               };
               const r = await api(`/meters/${S.buyMeterId}/purchases`, { method: 'POST', body });
               S.buyValue = '';
               await refreshWorkspace();
-              toast(`Added ${r.units} kWh (${gh(r.amount_ghs)})`);
-              S.tab = 'home';
+              const finishTxt = r.forecast && r.forecast.meter_finish_on ? ` · Finishes ${fdtFull(r.forecast.meter_finish_on)}` : '';
+              toast(`Added ${r.units} ${unitLabel} (${gh(r.amount_ghs)})${finishTxt}`);
+              S.tab = 'forecast';
               render();
             } catch (err) {
               errEl.textContent = err.message;
@@ -1534,26 +1644,27 @@ function viewBuy() {
             }
           },
         },
+        utilityTabs,
         el('div', { className: 'panel-head' },
           el('div', {},
-            el('h2', { className: 'panel-title' }, 'Electricity credit top-up'),
-            el('div', { className: 'meta-line' }, 'Calculate units and update your live prepaid meter balance')
+            el('h2', { className: 'panel-title' }, isElec ? 'Electricity credit top-up' : 'Water credit top-up'),
+            el('div', { className: 'meta-line' }, `Calculate ${unitLabel}, update meter balance, and preview the exact finish date`)
           ),
           el('div', { className: 'seg' },
             el('button', {
               type: 'button',
-              className: !isKwh ? 'on' : '',
+              className: !isUnitsMode ? 'on' : '',
               onclick: () => { S.buyMode = 'c'; S.buyValue = ''; render(); },
             }, 'Pay GH₵'),
             el('button', {
               type: 'button',
-              className: isKwh ? 'on' : '',
+              className: isUnitsMode ? 'on' : '',
               onclick: () => { S.buyMode = 'k'; S.buyValue = ''; render(); },
-            }, 'Buy kWh')
+            }, `Buy ${unitLabel}`)
           )
         ),
         el('div', { className: 'field' },
-          el('label', { for: 'buy-meter' }, 'Electricity meter'),
+          el('label', { for: 'buy-meter' }, isElec ? 'Electricity meter' : 'Water meter'),
           el(
             'select',
             {
@@ -1564,18 +1675,27 @@ function viewBuy() {
                 updateCalc();
               },
             },
-            elecMeters.map((m) =>
-              el('option', { value: m.id, selected: String(m.id) === String(S.buyMeterId) }, `${m.name} (${m.balance_kwh} kWh left)`)
+            metersForUtility.map((m) =>
+              el(
+                'option',
+                { value: m.id, selected: String(m.id) === String(S.buyMeterId) },
+                isElec
+                  ? `${m.name} (${m.balance_kwh} kWh left)`
+                  : `${m.name} (${m.water_balance_m3 > 0 ? `${m.water_balance_m3} m³ left` : `${m.monthly_use} m³/mo`})`
+              )
             )
           )
         ),
         el('div', { className: 'field' },
-          el('label', { for: 'buy-amt' }, isKwh ? 'Units to buy (kWh)' : 'Amount paid (GH₵)'),
+          el('label', { for: 'buy-amt' }, isUnitsMode ? `Units to buy (${unitLabel})` : 'Amount paid (GH₵)'),
           amtInput,
           el(
             'div',
             { className: 'preset-row' },
-            (isKwh ? [15, 30, 50, 100] : [20, 50, 100, 200]).map((v) =>
+            (isUnitsMode
+              ? (isElec ? [15, 30, 50, 100] : [2, 5, 10, 15])
+              : [20, 50, 100, 200]
+            ).map((v) =>
               el('button', {
                 type: 'button',
                 className: 'preset-btn',
@@ -1583,13 +1703,13 @@ function viewBuy() {
                   amtInput.value = v;
                   updateCalc();
                 },
-              }, isKwh ? `${v} kWh` : `GH₵ ${v}`)
+              }, isUnitsMode ? `${v} ${unitLabel}` : `GH₵ ${v}`)
             )
           )
         ),
         el('div', { className: 'field-row' },
           el('div', { className: 'field' }, el('label', { for: 'buy-date' }, 'Purchase date'), dateInput),
-          el('div', { className: 'field' }, el('label', { for: 'buy-note' }, 'Receipt / token note'), noteInput)
+          el('div', { className: 'field' }, el('label', { for: 'buy-note' }, 'Receipt / reference note'), noteInput)
         ),
         el('div', { style: 'margin:12px 0 16px;' }, previewEl),
         errEl,
@@ -1597,32 +1717,38 @@ function viewBuy() {
       )
     : el(
         'div',
-        { className: 'panel empty-box' },
-        el('h3', {}, 'No electricity meters yet'),
-        el('p', { className: 'mut', style: 'margin:0 0 16px;' }, 'Add a prepaid electricity meter to record purchases and estimate days remaining.'),
-        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, 'electricity') }, 'Add electricity meter')
+        { className: 'panel' },
+        utilityTabs,
+        el('div', { className: 'empty-box', style: 'padding:20px 10px;' },
+          el('h3', {}, isElec ? 'No electricity meters yet' : 'No water meters yet'),
+          el('p', { className: 'mut', style: 'margin:0 0 16px;' }, isElec
+            ? 'Add a prepaid electricity meter to record purchases and see the exact date credit finishes.'
+            : 'Add a water meter to buy water credit, track monthly m³ usage, and see the finish date.'),
+          el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, S.buyUtility) }, isElec ? 'Add electricity meter' : 'Add water meter')
+        )
       );
 
-  const waterSide = el(
+  const waterMeters = S.meters.filter((m) => m.type === 'water');
+  const buySide = el(
     'div',
     { className: 'stack' },
     el(
       'div',
       { className: 'panel' },
       el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
-        el('h3', { className: 'panel-title' }, 'Electricity Tariff'),
+        el('h3', { className: 'panel-title' }, isElec ? 'Electricity Tariff' : 'Water Tariff'),
         el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: openTariffModal }, 'Customize')
       ),
-      elecBands.length === 1
+      activeBands.length === 1
         ? el('div', { className: 'meter-metric', style: 'margin:4px 0 8px;' },
             el('span', { className: 'meter-metric-val' }, gh(primaryRate)),
-            el('span', { className: 'meter-metric-unit' }, 'per kWh')
+            el('span', { className: 'meter-metric-unit' }, `per ${unitLabel}`)
           )
         : el('div', { style: 'margin-bottom:10px;' },
-            elecBands.map((b) =>
+            activeBands.map((b) =>
               el('div', { className: 'band-row' },
-                el('span', {}, `${b.band_from}–${b.band_to == null ? '∞' : b.band_to} kWh`),
-                el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(b.rate_ghs)}/kWh`)
+                el('span', {}, `${b.band_from}–${b.band_to == null ? '∞' : b.band_to} ${unitLabel}`),
+                el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(b.rate_ghs)}/${unitLabel}`)
               )
             )
           ),
@@ -1631,7 +1757,16 @@ function viewBuy() {
     el(
       'div',
       { className: 'panel' },
-      el('h3', { className: 'panel-title', style: 'margin-bottom:12px;' }, 'Settle water bills'),
+      el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
+        el('h3', { className: 'panel-title' }, 'Finish Date Planner'),
+        el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => { S.tab = 'forecast'; render(); } }, 'Open tab')
+      ),
+      el('p', { className: 'mut', style: 'margin:0;' }, 'View when every electricity and water top-up finishes across all household meters.')
+    ),
+    el(
+      'div',
+      { className: 'panel' },
+      el('h3', { className: 'panel-title', style: 'margin-bottom:12px;' }, 'Settle monthly GWCL bills'),
       waterMeters.length
         ? el(
             'div',
@@ -1662,7 +1797,344 @@ function viewBuy() {
     )
   );
 
-  return el('div', { className: 'grid-main-side anim-enter' }, buyForm, waterSide);
+  return el('div', { className: 'grid-main-side anim-enter' }, buyForm, buySide);
+}
+
+function viewForecast() {
+  const elecMeters = S.meters.filter((m) => m.type === 'electricity');
+  const waterMeters = S.meters.filter((m) => m.type === 'water');
+
+  const soonestElec = elecMeters.slice().sort((a, b) => a.days_left - b.days_left)[0] || null;
+  const waterWithCredit = waterMeters.filter((m) => m.water_balance_m3 > 0).sort((a, b) => a.water_days_left - b.water_days_left);
+  const soonestWaterCredit = waterWithCredit[0] || null;
+  const soonestWaterDue = waterMeters.slice().sort((a, b) => a.days_to_due - b.days_to_due)[0] || null;
+
+  const isElec = S.forecastUtility === 'electricity';
+  const unitLabel = isElec ? 'kWh' : 'm³';
+  const metersForUtility = isElec ? elecMeters : waterMeters;
+  const selectedMeter = S.forecastMeterId === 'custom'
+    ? null
+    : (metersForUtility.find((m) => String(m.id) === String(S.forecastMeterId)) || metersForUtility[0] || null);
+  if (S.forecastMeterId !== 'custom' && selectedMeter) {
+    S.forecastMeterId = selectedMeter.id;
+  }
+
+  const defaultDailyRate = selectedMeter
+    ? getMeterDailyRate(selectedMeter)
+    : (isElec ? 5.0 : 0.3);
+  const activeRateVal = S.forecastDailyRate ? parseFloat(S.forecastDailyRate) : defaultDailyRate;
+
+  const isUnitsMode = S.forecastMode === 'u';
+  const amtInput = el('input', {
+    id: 'fc-amt',
+    type: 'number',
+    step: isElec ? '0.1' : '0.01',
+    min: '0.1',
+    className: 'input input-lg',
+    placeholder: isUnitsMode ? `0.0 ${unitLabel}` : '0.00 GH₵',
+    value: S.forecastValue,
+  });
+  const rateInput = el('input', {
+    id: 'fc-rate',
+    type: 'number',
+    step: '0.05',
+    min: '0.05',
+    className: 'input mono',
+    value: S.forecastDailyRate || String(r2(defaultDailyRate)),
+  });
+  const startInput = el('input', {
+    id: 'fc-date',
+    type: 'date',
+    className: 'input mono',
+    value: S.forecastStartDate || new Date().toISOString().slice(0, 10),
+  });
+  const previewBox = el('div', { className: 'calc-summary', style: 'margin-top:14px;' });
+  const errEl = el('p', { className: 'err-text', role: 'alert' });
+  const recordBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-full',
+      style: 'margin-top:12px;',
+      onclick: async () => {
+        if (!selectedMeter) {
+          openMeterModal(null, S.forecastUtility);
+          return;
+        }
+        errEl.textContent = '';
+        recordBtn.disabled = true;
+        try {
+          const val = parseFloat(amtInput.value) || 0;
+          if (val <= 0) throw new Error('Enter an amount above 0 to record');
+          const r = await api(`/meters/${selectedMeter.id}/purchases`, {
+            method: 'POST',
+            body: {
+              ...(isUnitsMode ? { units: val } : { amount_ghs: val }),
+              purchased_at: startInput.value ? `${startInput.value}T12:00:00.000Z` : undefined,
+            },
+          });
+          await refreshWorkspace();
+          const finishTxt = r.forecast && r.forecast.meter_finish_on ? ` · Finishes ${fdtFull(r.forecast.meter_finish_on)}` : '';
+          toast(`Recorded ${r.units} ${unitLabel}${finishTxt}`);
+          render();
+        } catch (err) {
+          errEl.textContent = err.message;
+          recordBtn.disabled = false;
+        }
+      },
+    },
+    selectedMeter ? `Record this ${isElec ? 'electricity' : 'water'} purchase` : `Add ${isElec ? 'electricity' : 'water'} meter to save`
+  );
+
+  function updateForecastCalc() {
+    const val = parseFloat(amtInput.value) || 0;
+    const rate = parseFloat(rateInput.value) || defaultDailyRate;
+    S.forecastValue = amtInput.value;
+    S.forecastDailyRate = rateInput.value;
+    S.forecastStartDate = startInput.value;
+
+    if (val <= 0) {
+      previewBox.replaceChildren(
+        el('div', { className: 'mut' }, `Enter an amount in GH₵ or ${unitLabel} to calculate the exact date your credit will finish.`)
+      );
+      return;
+    }
+
+    const units = isUnitsMode
+      ? val
+      : (isElec ? calcElecUnitsFromAmount(val) : calcWaterUnitsFromAmount(val));
+    const cost = isUnitsMode
+      ? (isElec ? calcElecCostFromUnits(val) : calcWaterCostFromUnits(val))
+      : val;
+
+    previewBox.replaceChildren(
+      ...renderFinishPreviewBox({
+        utility: S.forecastUtility,
+        meter: selectedMeter,
+        units,
+        cost,
+        purchasedAt: startInput.value,
+        customDailyRate: rate,
+      })
+    );
+  }
+
+  amtInput.addEventListener('input', updateForecastCalc);
+  rateInput.addEventListener('input', updateForecastCalc);
+  startInput.addEventListener('input', updateForecastCalc);
+  updateForecastCalc();
+
+  const banner = el(
+    'section',
+    { className: 'finish-banner' },
+    el('div', { className: 'panel-head', style: 'margin-bottom:14px;' },
+      el('div', {},
+        el('h2', { className: 'panel-title', style: 'font-size:20px;' }, 'Electricity & Water Finish Dates'),
+        el('div', { className: 'meta-line' }, 'Know the exact date each top-up finishes based on your household burn rate')
+      ),
+      el('button', { type: 'button', className: 'btn btn-sm', onclick: () => { S.tab = 'buy'; render(); } }, 'Buy credit')
+    ),
+    el('div', { className: 'kpi-grid', style: 'margin-bottom:0;' },
+      el('div', { className: 'kpi-cell' },
+        el('div', { className: 'kpi-label' }, 'Next electricity finish'),
+        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, soonestElec ? fdtFull(soonestElec.runs_out_on) : 'No ECG meter'),
+        el('div', { className: 'kpi-sub' }, soonestElec ? `${soonestElec.name} · ~${r1(soonestElec.days_left)} days left` : 'Add an electricity meter')
+      ),
+      el('div', { className: 'kpi-cell' },
+        el('div', { className: 'kpi-label' }, 'Next water credit finish'),
+        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, soonestWaterCredit ? fdtFull(soonestWaterCredit.water_runs_out_on) : (soonestWaterDue ? fdtFull(soonestWaterDue.due_on) : 'No water meter')),
+        el('div', { className: 'kpi-sub' }, soonestWaterCredit
+          ? `${soonestWaterCredit.name} · ~${soonestWaterCredit.water_days_left} days left`
+          : (soonestWaterDue ? `Next GWCL due date · ${soonestWaterDue.days_to_due}d` : 'Add a water meter'))
+      ),
+      el('div', { className: 'kpi-cell' },
+        el('div', { className: 'kpi-label' }, 'Daily electricity burn'),
+        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, `${r1(elecMeters.reduce((s, m) => s + Number(m.daily_use || 0), 0))} kWh/d`),
+        el('div', { className: 'kpi-sub' }, `${elecMeters.length} electricity meter(s)`)
+      ),
+      el('div', { className: 'kpi-cell' },
+        el('div', { className: 'kpi-label' }, 'Daily water burn'),
+        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, `${r2(waterMeters.reduce((s, m) => s + getMeterDailyRate(m), 0))} m³/d`),
+        el('div', { className: 'kpi-sub' }, `${waterMeters.length} water meter(s)`)
+      )
+    )
+  );
+
+  const calculatorPanel = el(
+    'div',
+    { className: 'panel' },
+    el('div', { className: 'panel-head' },
+      el('div', {},
+        el('h2', { className: 'panel-title' }, 'Finish Date Calculator'),
+        el('div', { className: 'meta-line' }, 'Test any top-up amount to see the exact date it runs out')
+      ),
+      el('div', { className: 'seg' },
+        el('button', {
+          type: 'button',
+          className: isElec ? 'on' : '',
+          onclick: () => {
+            S.forecastUtility = 'electricity';
+            S.forecastMeterId = null;
+            S.forecastDailyRate = '';
+            render();
+          },
+        }, 'Electricity'),
+        el('button', {
+          type: 'button',
+          className: !isElec ? 'on' : '',
+          onclick: () => {
+            S.forecastUtility = 'water';
+            S.forecastMeterId = null;
+            S.forecastDailyRate = '';
+            render();
+          },
+        }, 'Water')
+      )
+    ),
+    el('div', { className: 'field-row' },
+      el('div', { className: 'field' },
+        el('label', { for: 'fc-meter' }, 'Meter'),
+        el('select', {
+          id: 'fc-meter',
+          className: 'select',
+          onchange: (e) => {
+            S.forecastMeterId = e.target.value;
+            S.forecastDailyRate = '';
+            render();
+          },
+        },
+          metersForUtility.map((m) =>
+            el('option', { value: m.id, selected: selectedMeter && String(m.id) === String(selectedMeter.id) },
+              isElec ? `${m.name} (${m.balance_kwh} kWh)` : `${m.name} (${m.water_balance_m3 || 0} m³)`)
+          ),
+          el('option', { value: 'custom', selected: !selectedMeter }, 'Custom estimate (no meter balance)')
+        )
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'fc-rate' }, `Daily usage (${unitLabel}/day)`),
+        rateInput
+      )
+    ),
+    el('div', { className: 'field' },
+      el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;' },
+        el('label', { for: 'fc-amt', style: 'margin:0;' }, isUnitsMode ? `Units (${unitLabel})` : 'Purchase amount (GH₵)'),
+        el('div', { className: 'seg' },
+          el('button', { type: 'button', className: !isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'c'; render(); } }, 'GH₵'),
+          el('button', { type: 'button', className: isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'u'; render(); } }, unitLabel)
+        )
+      ),
+      amtInput,
+      el('div', { className: 'preset-row' },
+        (isUnitsMode
+          ? (isElec ? [20, 40, 60, 100] : [2, 5, 8, 12])
+          : [20, 50, 100, 200]
+        ).map((v) =>
+          el('button', {
+            type: 'button',
+            className: 'preset-btn',
+            onclick: () => { amtInput.value = v; updateForecastCalc(); },
+          }, isUnitsMode ? `${v} ${unitLabel}` : `GH₵ ${v}`)
+        )
+      )
+    ),
+    el('div', { className: 'field' },
+      el('label', { for: 'fc-date' }, 'Purchase start date'),
+      startInput
+    ),
+    previewBox,
+    errEl,
+    recordBtn
+  );
+
+  const schedulePanel = el(
+    'div',
+    { className: 'panel' },
+    el('div', { className: 'panel-head' },
+      el('div', {},
+        el('h2', { className: 'panel-title' }, 'Active Meter Finish Schedule'),
+        el('div', { className: 'meta-line' }, `${S.meters.length} household meter(s) tracked`)
+      ),
+      el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => openMeterModal(null) }, 'Add meter')
+    ),
+    S.meters.length
+      ? el('div', { className: 'alert-list' },
+          S.meters.map((m) => {
+            const mElec = m.type === 'electricity';
+            const finishDateStr = mElec
+              ? fdtFull(m.runs_out_on)
+              : (m.water_balance_m3 > 0 ? fdtFull(m.water_runs_out_on) : `Cycle due ${fdtFull(m.due_on)}`);
+            const detailStr = mElec
+              ? `${m.balance_kwh} kWh left · ${m.daily_use} kWh/day · ~${r1(m.days_left)} days`
+              : (m.water_balance_m3 > 0
+                  ? `${m.water_balance_m3} m³ credit · ${m.water_daily_m3} m³/day · ~${m.water_days_left} days`
+                  : `Used ${m.used_m3} / ${m.monthly_use} m³ · Est. ${gh(m.estimated_bill)}`);
+            return el('div', { className: 'alert-row' },
+              el('div', {},
+                el('div', { className: 'alert-title' }, `${m.name} · ${mElec ? 'Electricity' : 'Water'}`),
+                el('div', { className: 'alert-msg' }, detailStr),
+                el('div', { className: 'finish-date-sub', style: 'color:var(--accent-text);margin-top:4px;font-weight:600;' }, `Finishes: ${finishDateStr}`)
+              ),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-sm',
+                onclick: () => { S.buyUtility = m.type; S.buyMeterId = m.id; S.tab = 'buy'; render(); },
+              }, 'Top up')
+            );
+          })
+        )
+      : el('p', { className: 'mut', style: 'margin:0;' }, 'Add an electricity or water meter to see live finish dates here.')
+  );
+
+  const historyPanel = el(
+    'div',
+    { className: 'panel', style: 'margin-top:20px;' },
+    el('div', { className: 'panel-head' },
+      el('div', {},
+        el('h2', { className: 'panel-title' }, 'Purchase Finish Date Log'),
+        el('div', { className: 'meta-line' }, 'Finish dates computed for every electricity & water purchase')
+      ),
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => { S.tab = 'usage'; render(); } }, 'Open full ledger')
+    ),
+    S.purchases.length
+      ? el('div', { className: 'table-wrap' },
+          el('table', { className: 'ledger-table' },
+            el('thead', {},
+              el('tr', {},
+                el('th', {}, 'Bought On'),
+                el('th', {}, 'Meter'),
+                el('th', {}, 'Utility'),
+                el('th', { className: 'num' }, 'Units'),
+                el('th', { className: 'num' }, 'Amount'),
+                el('th', { className: 'num' }, 'Duration'),
+                el('th', {}, 'Finish Date'),
+                el('th', {}, 'Status')
+              )
+            ),
+            el('tbody', {},
+              S.purchases.slice(0, 20).map((p) => {
+                const u = p.meter_type === 'electricity' ? 'kWh' : 'm³';
+                return el('tr', {},
+                  el('td', { className: 'mono' }, fdt(p.created_at)),
+                  el('td', { style: 'font-weight:500;color:var(--ink);' }, p.meter_name),
+                  el('td', {}, p.meter_type === 'electricity' ? 'Electricity' : 'Water'),
+                  el('td', { className: 'num mono' }, `${p.meter_type === 'electricity' ? r1(p.units) : r2(p.units)} ${u}`),
+                  el('td', { className: 'num mono' }, gh(p.amount_ghs)),
+                  el('td', { className: 'num mono' }, p.days_lasted != null ? `${p.days_lasted} d` : '—'),
+                  el('td', { className: 'mono', style: 'font-weight:600;color:var(--ink);' }, p.estimated_finish_on ? fdtFull(p.estimated_finish_on) : '—'),
+                  el('td', {}, el('span', { className: `status-label ${p.is_finished ? 'status-a' : 'status-g'}` }, p.is_finished ? 'Finished' : 'Active'))
+                );
+              })
+            )
+          )
+        )
+      : el('p', { className: 'mut', style: 'margin:0;' }, 'No purchases recorded yet. Record an electricity or water purchase above to see its finish date here.')
+  );
+
+  return el('div', { className: 'anim-enter' },
+    banner,
+    el('div', { className: 'grid-2' }, calculatorPanel, schedulePanel),
+    historyPanel
+  );
 }
 
 function viewWater() {
@@ -1796,12 +2268,13 @@ function viewWater() {
 }
 
 function downloadLedgerCsv(rows) {
-  const header = ['Date', 'Meter', 'Type', 'Units', 'Amount_GHS', 'Note'];
+  const header = ['Date', 'Meter', 'Type', 'Units', 'Amount_GHS', 'Days_Lasted', 'Estimated_Finish_Date', 'Note'];
   const lines = [header.join(',')];
   for (const r of rows) {
     const safeName = `"${String(r.meter_name).replace(/"/g, '""')}"`;
     const safeNote = `"${String(r.note || '').replace(/"/g, '""')}"`;
-    lines.push([r.created_at.slice(0, 10), safeName, r.meter_type, r.units, r.amount_ghs, safeNote].join(','));
+    const finishDate = r.estimated_finish_on ? r.estimated_finish_on.slice(0, 10) : '';
+    lines.push([r.created_at.slice(0, 10), safeName, r.meter_type, r.units, r.amount_ghs, r.days_lasted ?? '', finishDate, safeNote].join(','));
   }
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -1863,13 +2336,13 @@ function viewUsage() {
     countLabel.textContent = `${rows.length} transaction(s)`;
     if (!rows.length) {
       tbody.replaceChildren(
-        el('tr', {}, el('td', { colspan: 6, className: 'mut', style: 'text-align:center;padding:24px;' }, 'No matching transactions found.'))
+        el('tr', {}, el('td', { colspan: 7, className: 'mut', style: 'text-align:center;padding:24px;' }, 'No matching transactions found.'))
       );
       return;
     }
 
     tbody.replaceChildren(
-      rows.map((p) => {
+      ...rows.map((p) => {
         const isConfirming = S.confirmDeletePurchaseId === p.id;
         return el(
           'tr',
@@ -1882,6 +2355,14 @@ function viewUsage() {
           el('td', {}, p.meter_type === 'electricity' ? 'Electricity' : 'Water'),
           el('td', { className: 'num mono' }, p.meter_type === 'electricity' ? `${r1(p.units)} kWh` : `${p.units} m³`),
           el('td', { className: 'num mono', style: 'font-weight:600;color:var(--ink);' }, gh(p.amount_ghs)),
+          el('td', { className: 'mono' },
+            p.estimated_finish_on
+              ? el('div', {},
+                  el('div', { style: 'font-weight:600;color:var(--accent-text);' }, fdtFull(p.estimated_finish_on)),
+                  el('div', { className: 'mut' }, `${p.days_lasted}d`)
+                )
+              : '—'
+          ),
           el(
             'td',
             { className: 'num' },
@@ -1971,6 +2452,7 @@ function viewUsage() {
             el('th', {}, 'Utility'),
             el('th', { className: 'num' }, 'Units'),
             el('th', { className: 'num' }, 'Amount'),
+            el('th', {}, 'Finish Date'),
             el('th', { className: 'num' }, 'Action')
           )
         ),
@@ -2537,6 +3019,7 @@ function renderShell() {
   const navItems = [
     { id: 'home', label: 'Overview', icon: 'home' },
     { id: 'buy', label: 'Buy Credit', icon: 'card' },
+    { id: 'forecast', label: 'Finish Dates', icon: 'calendar' },
     { id: 'water', label: 'Water & Tariffs', icon: 'drop' },
     { id: 'usage', label: 'Usage & Ledger', icon: 'chart' },
     { id: 'settings', label: 'Settings', icon: 'sliders' },
@@ -2688,6 +3171,7 @@ function renderShell() {
   const views = {
     home: viewOverview,
     buy: viewBuy,
+    forecast: viewForecast,
     water: viewWater,
     usage: viewUsage,
     settings: viewSettings,
@@ -2712,7 +3196,7 @@ function renderShell() {
           className: S.tab === item.id ? 'on' : '',
           onclick: () => { S.tab = item.id; render(); },
         },
-        item.id === 'home' ? 'Overview' : item.id === 'buy' ? 'Buy' : item.id === 'water' ? 'Water' : item.id === 'usage' ? 'Usage' : 'Settings'
+        item.id === 'home' ? 'Overview' : item.id === 'buy' ? 'Buy' : item.id === 'forecast' ? 'Finish' : item.id === 'water' ? 'Water' : item.id === 'usage' ? 'Usage' : 'Settings'
       )
     )
   );

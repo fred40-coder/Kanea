@@ -22,7 +22,8 @@ import {
   requireAuth,
   type AuthRequest,
 } from './src/middleware/auth.ts';
-import { currentBalance, metersRouter, viewMeter } from './src/meters.ts';
+import { currentBalance, meterDailyRate, metersRouter, viewMeter } from './src/meters.ts';
+import { calculatePurchaseRunOut } from './src/forecast.ts';
 import { bands } from './src/tariff.ts';
 import {
   checkAndDispatchUserAlerts,
@@ -280,7 +281,12 @@ app.use('/api/meters', requireAuth, metersRouter);
 
 app.get('/api/purchases', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    let list = await store.purchases.listByUser(req.userId!);
+    const [rawPurchases, rawMeters] = await Promise.all([
+      store.purchases.listByUser(req.userId!),
+      store.meters.listByUser(req.userId!),
+    ]);
+    const meterMap = new Map(rawMeters.map((m) => [m.id, m]));
+    let list = rawPurchases;
     const { type, meter_id, q } = req.query;
     if (type === 'electricity' || type === 'water') {
       list = list.filter((p) => p.meter_type === type);
@@ -298,7 +304,23 @@ app.get('/api/purchases', requireAuth, async (req: AuthRequest, res: Response) =
           (p.note && p.note.toLowerCase().includes(term))
       );
     }
-    res.json(list.slice(0, 200));
+    const enriched = list.slice(0, 200).map((p) => {
+      const m = meterMap.get(p.meter_id);
+      const dailyRate = m ? meterDailyRate(m) : p.meter_type === 'electricity' ? 1 : 0.3;
+      const runOut = calculatePurchaseRunOut({
+        units: p.units,
+        dailyRate,
+        purchasedAt: p.created_at,
+      });
+      return {
+        ...p,
+        daily_rate: +dailyRate.toFixed(2),
+        days_lasted: runOut.daysLasted,
+        estimated_finish_on: runOut.estimatedFinishOn,
+        is_finished: runOut.isFinished,
+      };
+    });
+    res.json(enriched);
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load purchases' });
   }

@@ -1,7 +1,15 @@
 import express, { type Response } from 'express';
 import { store, type AppMeter } from './db/store.ts';
 import type { AuthRequest } from './middleware/auth.ts';
-import { elecCostFromUnits, elecUnitsFromAmount, waterBill, waterBreakdown } from './tariff.ts';
+import {
+  elecCostFromUnits,
+  elecUnitsFromAmount,
+  waterBill,
+  waterBreakdown,
+  waterCostFromUnits,
+  waterUnitsFromAmount,
+} from './tariff.ts';
+import { calculatePurchaseForecast, statusFromDays, waterDailyUseFromMonthly } from './forecast.ts';
 
 export const metersRouter = express.Router();
 
@@ -16,10 +24,15 @@ const nonNeg = (v: unknown) => {
 };
 const round = (n: number, d = 2) => +Number(n).toFixed(d);
 
-export const currentBalance = (m: AppMeter) =>
-  Math.max(0, m.balance - m.dailyUse * ((Date.now() - m.balanceAt.getTime()) / DAY));
+export const meterDailyRate = (m: AppMeter) =>
+  m.type === 'electricity'
+    ? Math.max(0.05, m.dailyUse)
+    : waterDailyUseFromMonthly(m.monthlyUse, m.dailyUse);
 
-const status = (days: number) => (days > 7 ? 'green' : days > 2 ? 'amber' : 'red');
+export const currentBalance = (m: AppMeter) =>
+  Math.max(0, m.balance - meterDailyRate(m) * ((Date.now() - m.balanceAt.getTime()) / DAY));
+
+const status = statusFromDays;
 
 function dueDate(day: number) {
   const n = new Date();
@@ -62,6 +75,11 @@ export async function viewMeter(m: AppMeter) {
     waterBreakdown(projectedM3, m.userId),
   ]);
 
+  const waterBal = round(currentBalance(m), 2);
+  const waterDaily = round(meterDailyRate(m), 2);
+  const waterDaysLeft = waterBal > 0 ? round(waterBal / waterDaily, 1) : 0;
+  const waterRunsOutOn = waterBal > 0 ? new Date(Date.now() + (waterBal / waterDaily) * DAY).toISOString() : null;
+
   return {
     ...base,
     used_m3: round(m.usedThisMonth, 2),
@@ -74,7 +92,11 @@ export async function viewMeter(m: AppMeter) {
     projected_breakdown: projectedBreakdown,
     due_on: due.toISOString(),
     days_to_due: daysToDue,
-    status: status(daysToDue),
+    water_balance_m3: waterBal,
+    water_daily_m3: waterDaily,
+    water_days_left: waterDaysLeft,
+    water_runs_out_on: waterRunsOutOn,
+    status: waterBal > 0 ? status(Math.min(daysToDue, waterDaysLeft)) : status(daysToDue),
   };
 }
 
@@ -274,23 +296,48 @@ metersRouter.get('/:id/purchases', async (req: AuthRequest, res: Response) => {
 metersRouter.post('/:id/purchases', async (req: AuthRequest, res: Response) => {
   try {
     const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Electricity meter not found' });
+    if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Meter not found' });
     const m = await store.meters.findOwned(id, req.userId!);
-    if (!m || m.type !== 'electricity') return res.status(404).json({ error: 'Electricity meter not found' });
-    if (!(await elecUnitsFromAmount(1, req.userId!))) {
-      return res.status(400).json({ error: 'Configure an electricity tariff rate first' });
-    }
-    let amount = pos(req.body && req.body.amount_ghs);
-    let units = pos(req.body && req.body.units);
-    if (!amount && !units) return res.status(400).json({ error: 'Enter an amount in GH₵ or units in kWh' });
-    if (!units) units = await elecUnitsFromAmount(amount, req.userId!);
-    else amount = await elecCostFromUnits(units, req.userId!);
-    if (!(units > 0) || units > 10000) {
-      return res.status(400).json({ error: 'Enter a valid unit amount (up to 10,000 kWh)' });
+    if (!m) return res.status(404).json({ error: 'Meter not found' });
+
+    const isElec = m.type === 'electricity';
+    const unitLabel = isElec ? 'kWh' : 'm³';
+    const hasRate = isElec
+      ? await elecUnitsFromAmount(1, req.userId!)
+      : await waterUnitsFromAmount(1, req.userId!);
+    if (!hasRate) {
+      return res.status(400).json({ error: `Configure ${isElec ? 'an electricity' : 'a water'} tariff rate first` });
     }
 
+    let amount = pos(req.body && req.body.amount_ghs);
+    let units = pos(req.body && req.body.units);
+    if (!amount && !units) {
+      return res.status(400).json({ error: `Enter an amount in GH₵ or units in ${unitLabel}` });
+    }
+    if (!units) {
+      units = isElec
+        ? await elecUnitsFromAmount(amount, req.userId!)
+        : await waterUnitsFromAmount(amount, req.userId!);
+    } else {
+      amount = isElec
+        ? await elecCostFromUnits(units, req.userId!)
+        : await waterCostFromUnits(units, req.userId!);
+    }
+    if (!(units > 0) || units > 10000) {
+      return res.status(400).json({ error: `Enter a valid unit amount (up to 10,000 ${unitLabel})` });
+    }
+
+    const purchasedAt = safeDate(req.body && req.body.purchased_at);
+    const prevBalance = currentBalance(m);
+    const forecast = calculatePurchaseForecast({
+      currentBalance: prevBalance,
+      addedUnits: units,
+      dailyRate: meterDailyRate(m),
+      purchasedAt,
+    });
+
     const updated = await store.meters.update(m.id, {
-      balance: currentBalance(m) + units,
+      balance: round(prevBalance + units, 2),
       balanceAt: new Date(),
     });
     const purchase = await store.purchases.create({
@@ -298,13 +345,25 @@ metersRouter.post('/:id/purchases', async (req: AuthRequest, res: Response) => {
       amountGhs: round(amount),
       units: round(units),
       note: req.body && req.body.note ? String(req.body.note).trim() : null,
-      createdAt: safeDate(req.body && req.body.purchased_at),
+      createdAt: purchasedAt,
     });
 
     res.status(201).json({
       units: round(units),
       amount_ghs: round(amount),
-      purchase,
+      purchase: {
+        ...purchase,
+        days_lasted: forecast.addedDays,
+        estimated_finish_on: forecast.purchaseFinishOn,
+        daily_rate: forecast.dailyRate,
+      },
+      forecast: {
+        purchase_finish_on: forecast.purchaseFinishOn,
+        meter_finish_on: forecast.meterFinishOn,
+        days_lasted: forecast.addedDays,
+        total_days_left: forecast.totalDaysLeft,
+        daily_rate: forecast.dailyRate,
+      },
       meter: await viewMeter(updated!),
     });
   } catch (err: unknown) {

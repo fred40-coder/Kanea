@@ -14,8 +14,7 @@ function tieredCharge(units: number, list: TariffBandView[]): number {
   return total;
 }
 
-export async function elecUnitsFromAmount(amountGhs: number, userId: UserId | null = null): Promise<number> {
-  const list = await bands('electricity', userId);
+function unitsFromAmount(amountGhs: number, list: TariffBandView[]): number {
   if (!list.length) return 0;
   let remainingCost = Number(amountGhs) || 0;
   let totalUnits = 0;
@@ -34,8 +33,20 @@ export async function elecUnitsFromAmount(amountGhs: number, userId: UserId | nu
   return totalUnits;
 }
 
+export async function elecUnitsFromAmount(amountGhs: number, userId: UserId | null = null): Promise<number> {
+  return unitsFromAmount(amountGhs, await bands('electricity', userId));
+}
+
 export async function elecCostFromUnits(units: number, userId: UserId | null = null): Promise<number> {
   return tieredCharge(Number(units) || 0, await bands('electricity', userId));
+}
+
+export async function waterUnitsFromAmount(amountGhs: number, userId: UserId | null = null): Promise<number> {
+  return unitsFromAmount(amountGhs, await bands('water', userId));
+}
+
+export async function waterCostFromUnits(m3: number, userId: UserId | null = null): Promise<number> {
+  return tieredCharge(Number(m3) || 0, await bands('water', userId));
 }
 
 export async function waterBill(m3: number, userId: UserId | null = null): Promise<number> {
