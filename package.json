@@ -6,8 +6,8 @@
   "scripts": {
     "start": "tsx server.ts",
     "dev": "tsx --watch server.ts",
-    "build": "esbuild src/lib/firebase.ts --bundle --outfile=pwa/firebase-bridge.js --platform=browser --format=iife --minify && tsc --noEmit",
-    "lint": "tsc --noEmit && node --check app.js && node --check sw.js"
+    "build": "esbuild src/lib/firebase.ts --bundle --outfile=pwa/firebase-bridge.js --platform=browser --format=iife --minify && node scripts/build-public.mjs && tsc --noEmit",
+    "lint": "tsc --noEmit && node --check app.js && node --check sw.js && node --check scripts/build-public.mjs"
   },
   "engines": {
     "node": ">=18"

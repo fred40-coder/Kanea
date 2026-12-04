@@ -1,4 +1,4 @@
-import { store, type TariffBandView, type UserId } from './db/store.ts';
+import { store, type TariffBandView, type UserId } from './db/store';
 
 export const bands = (type: string, userId: UserId | null = null) =>
   store.tariffs.listByType(type, userId);

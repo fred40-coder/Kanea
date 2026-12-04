@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { eq, sql } from 'drizzle-orm';
-import { db } from './index.ts';
-import { alertSettings, meters, tariffs, users } from './schema.ts';
-import { httpError, type AppUser } from './types.ts';
+import { db } from './index';
+import { alertSettings, meters, tariffs, users } from './schema';
+import { httpError, type AppUser } from './types';
 
 export type DbUser = typeof users.$inferSelect;
 

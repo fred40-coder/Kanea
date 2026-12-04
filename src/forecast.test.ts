@@ -5,7 +5,7 @@ import {
   calculatePurchaseRunOut,
   statusFromDays,
   waterDailyUseFromMonthly,
-} from './forecast.ts';
+} from './forecast';
 
 test('calculates electricity purchase finish date and combined meter run-out date', () => {
   const purchasedAt = '2026-12-01T12:00:00.000Z';

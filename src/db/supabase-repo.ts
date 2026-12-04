@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createSupabaseAnonClient, getSupabaseAdmin } from '../lib/supabase.ts';
+import { createSupabaseAnonClient, getSupabaseAdmin } from '../lib/supabase';
 import {
   httpError,
   type AppAlertSettings,
@@ -14,7 +14,7 @@ import {
   type SmsAlertRow,
   type TariffBandView,
   type UserId,
-} from './types.ts';
+} from './types';
 
 interface SbProfileRow {
   id: string;

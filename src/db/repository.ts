@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db } from './index';
 import {
   alertSettings,
   meters,
@@ -8,7 +8,7 @@ import {
   readings,
   tariffs,
   users,
-} from './schema.ts';
+} from './schema';
 
 export type DbMeter = typeof meters.$inferSelect;
 export type DbReading = typeof readings.$inferSelect;

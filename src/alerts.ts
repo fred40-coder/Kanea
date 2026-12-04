@@ -1,7 +1,7 @@
 import cron from 'node-cron';
-import { store, type AppMeter, type AppUser, type UserId } from './db/store.ts';
-import { viewMeter } from './meters.ts';
-import sendSms from './sms.ts';
+import { store, type AppMeter, type AppUser, type UserId } from './db/store';
+import { viewMeter } from './meters';
+import sendSms from './sms';
 
 function buildAlertMessage(m: AppMeter, v: Awaited<ReturnType<typeof viewMeter>>) {
   if (m.type === 'electricity' && 'days_left' in v) {

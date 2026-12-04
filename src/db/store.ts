@@ -1,6 +1,6 @@
-import { isSupabaseConfigured } from '../lib/supabase.ts';
-import { repo } from './repository.ts';
-import { supabaseRepo } from './supabase-repo.ts';
+import { isSupabaseConfigured } from '../lib/supabase';
+import { repo } from './repository';
+import { supabaseRepo } from './supabase-repo';
 import type {
   AppAlertSettings,
   AppMeter,
@@ -14,7 +14,7 @@ import type {
   SmsAlertRow,
   TariffBandView,
   UserId,
-} from './types.ts';
+} from './types';
 import {
   createEmailPasswordUser,
   createGuestUser,
@@ -25,7 +25,7 @@ import {
   updateUserPassword,
   updateUserProfile,
   verifyEmailPasswordUser,
-} from './users.ts';
+} from './users';
 
 export type {
   AppAlertSettings,
@@ -40,7 +40,7 @@ export type {
   SmsAlertRow,
   TariffBandView,
   UserId,
-} from './types.ts';
+} from './types';
 
 export const store = {
   isSupabase: () => isSupabaseConfigured(),

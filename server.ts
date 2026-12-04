@@ -12,7 +12,7 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
   console.warn('[Kanea] Session key initialized in memory');
 }
 
-import { store } from './src/db/store.ts';
+import { store } from './src/db/store';
 import {
   authRouter,
   normPhone,
@@ -21,19 +21,32 @@ import {
   publicUser,
   requireAuth,
   type AuthRequest,
-} from './src/middleware/auth.ts';
-import { currentBalance, meterDailyRate, metersRouter, viewMeter } from './src/meters.ts';
-import { calculatePurchaseRunOut } from './src/forecast.ts';
-import { bands } from './src/tariff.ts';
+} from './src/middleware/auth';
+import { currentBalance, meterDailyRate, metersRouter, viewMeter } from './src/meters';
+import { calculatePurchaseRunOut } from './src/forecast';
+import { bands } from './src/tariff';
 import {
   checkAndDispatchUserAlerts,
   evaluateUserAlerts,
   sendTestAlert,
   startAlertsCron,
-} from './src/alerts.ts';
+} from './src/alerts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const currentDir = (() => {
+  try {
+    if (typeof __dirname === 'string') return __dirname;
+  } catch {
+    // ignore in ESM
+  }
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // ignore
+  }
+  return process.cwd();
+})();
 
 const app = express();
 app.set('trust proxy', 1);
@@ -545,39 +558,39 @@ app.post('/api/alerts/test', requireAuth, async (req: AuthRequest, res: Response
 app.use('/api', (_req: Request, res: Response) => res.status(404).json({ error: 'Not found' }));
 app.get('/', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'index.html'));
+  res.sendFile(path.join(currentDir, 'index.html'));
 });
 app.get('/index.html', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'index.html'));
+  res.sendFile(path.join(currentDir, 'index.html'));
 });
 app.get('/app.js', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'app.js'));
+  res.sendFile(path.join(currentDir, 'app.js'));
 });
 app.get('/style.css', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'style.css'));
+  res.sendFile(path.join(currentDir, 'style.css'));
 });
 app.get('/firebase-bridge.js', (_req: Request, res: Response) => {
   res.type('application/javascript');
-  res.sendFile(path.join(__dirname, 'pwa', 'firebase-bridge.js'));
+  res.sendFile(path.join(currentDir, 'pwa', 'firebase-bridge.js'));
 });
 app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
   res.type('application/manifest+json');
-  res.sendFile(path.join(__dirname, 'pwa', 'manifest.webmanifest'));
+  res.sendFile(path.join(currentDir, 'pwa', 'manifest.webmanifest'));
 });
 app.get('/sw.js', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, 'sw.js'));
+  res.sendFile(path.join(currentDir, 'sw.js'));
 });
-app.get('/icon.svg', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'pwa', 'icon.svg')));
-app.get('/pwa-192x192.png', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'pwa', 'pwa-192x192.png')));
-app.get('/pwa-512x512.png', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'pwa', 'pwa-512x512.png')));
-app.get('/pwa-maskable-512x512.png', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'pwa', 'pwa-maskable-512x512.png')));
-app.get('/apple-touch-icon.png', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'pwa', 'apple-touch-icon.png')));
+app.get('/icon.svg', (_req: Request, res: Response) => res.sendFile(path.join(currentDir, 'pwa', 'icon.svg')));
+app.get('/pwa-192x192.png', (_req: Request, res: Response) => res.sendFile(path.join(currentDir, 'pwa', 'pwa-192x192.png')));
+app.get('/pwa-512x512.png', (_req: Request, res: Response) => res.sendFile(path.join(currentDir, 'pwa', 'pwa-512x512.png')));
+app.get('/pwa-maskable-512x512.png', (_req: Request, res: Response) => res.sendFile(path.join(currentDir, 'pwa', 'pwa-maskable-512x512.png')));
+app.get('/apple-touch-icon.png', (_req: Request, res: Response) => res.sendFile(path.join(currentDir, 'pwa', 'apple-touch-icon.png')));
 app.get('/assets/kanea-logo.jpg', (_req: Request, res: Response) =>
-  res.sendFile(path.join(__dirname, 'src', 'assets', 'images', 'kanea_adinkra_logo_1796289108499.jpg'))
+  res.sendFile(path.join(currentDir, 'src', 'assets', 'images', 'kanea_adinkra_logo_1796289108499.jpg'))
 );
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -585,8 +598,12 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Something went wrong. Try again.' });
 });
 
-const port = Number(process.env.PORT || 3000);
-app.listen(port, '0.0.0.0', () => {
-  console.log(`Kanea is running on http://0.0.0.0:${port}`);
-  startAlertsCron();
-});
+if (!process.env.VERCEL) {
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Kanea is running on http://0.0.0.0:${port}`);
+    startAlertsCron();
+  });
+}
+
+export default app;

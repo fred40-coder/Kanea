@@ -64,3 +64,14 @@ git branch -M main
 git remote add origin https://github.com/fred40-coder/Kanea.git
 git push -u origin main
 ```
+
+## Deploying to Vercel
+
+1. Push the latest files (including `vercel.json`, `api/index.ts`, and `scripts/build-public.mjs`) to your GitHub `main` branch.
+2. In Vercel **Project Settings → Environment Variables**, add:
+   - `SUPABASE_URL`
+   - `SUPABASE_ANON_KEY`
+   - `SUPABASE_SERVICE_ROLE_KEY`
+   - `JWT_SECRET` (any random 32+ character string so sessions stay valid across serverless instances)
+3. In **Build & Development Settings**, keep Framework Preset as **Other** (or let `vercel.json` handle `buildCommand: "npm run build"` and `outputDirectory: "public"`).
+4. If using Google sign-in on your Vercel domain, add your `*.vercel.app` (or custom) domain under **Firebase Console → Authentication → Settings → Authorized domains**.

@@ -1,6 +1,6 @@
 import express, { type Response } from 'express';
-import { store, type AppMeter } from './db/store.ts';
-import type { AuthRequest } from './middleware/auth.ts';
+import { store, type AppMeter } from './db/store';
+import type { AuthRequest } from './middleware/auth';
 import {
   elecCostFromUnits,
   elecUnitsFromAmount,
@@ -8,8 +8,8 @@ import {
   waterBreakdown,
   waterCostFromUnits,
   waterUnitsFromAmount,
-} from './tariff.ts';
-import { calculatePurchaseForecast, statusFromDays, waterDailyUseFromMonthly } from './forecast.ts';
+} from './tariff';
+import { calculatePurchaseForecast, statusFromDays, waterDailyUseFromMonthly } from './forecast';
 
 export const metersRouter = express.Router();
 

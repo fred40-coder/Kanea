@@ -1,7 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import jwt from 'jsonwebtoken';
-import { adminAuth } from '../lib/firebase-admin.ts';
-import { store, type AppUser, type UserId } from '../db/store.ts';
+import { adminAuth } from '../lib/firebase-admin';
+import { store, type AppUser, type UserId } from '../db/store';
 
 export const phoneRe = /^\+?[0-9]{9,15}$/;
 export const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
