@@ -52,6 +52,7 @@ const ICON_PATHS = {
   close: ['M6 6l12 12', 'M18 6L6 18'],
   download: ['M12 3v12', 'M7 10l5 5 5-5', 'M4 19h16'],
   calendar: ['M3 6h18v15H3z', 'M3 10h18', 'M8 3v4', 'M16 3v4'],
+  menu: ['M4 6h16', 'M4 12h16', 'M4 18h16'],
 };
 
 function icon(name, size = 18) {
@@ -117,6 +118,7 @@ const S = {
   ledgerSearch: '',
   confirmDeleteMeterId: null,
   confirmDeletePurchaseId: null,
+  navOpen: false,
   theme: null,
   isStandalone: false,
   isIOS: false,
@@ -215,8 +217,6 @@ const TAB_TITLES = {
   home: 'Overview',
   buy: 'Buy Credit',
   forecast: 'Finish Dates',
-  water: 'Water & Tariffs',
-  usage: 'Usage & Ledger',
   settings: 'Settings',
 };
 
@@ -528,6 +528,54 @@ function openMeterModal(existing = null, defaultType = 'electricity') {
     const errEl = el('p', { className: 'err-text', role: 'alert' });
     const submitBtn = el('button', { type: 'submit', className: 'btn' }, isEdit ? 'Save changes' : 'Add meter');
 
+    const balInput = el('input', {
+      id: 'm-bal',
+      name: 'balance',
+      type: 'number',
+      step: '0.1',
+      min: '0',
+      required: true,
+      placeholder: 'e.g. 32.5',
+      className: 'input mono',
+      value: existing ? existing.balance_kwh : '',
+    });
+    const dailyInput = el('input', {
+      id: 'm-daily',
+      name: 'daily_use',
+      type: 'number',
+      step: '0.1',
+      min: '0.1',
+      required: true,
+      placeholder: 'e.g. 5.5',
+      className: 'input mono',
+      value: existing ? existing.daily_use : '',
+    });
+    const meterFinishHint = el('div', { className: 'calc-summary', style: 'margin-bottom:12px;padding:12px 14px;' });
+
+    function updateMeterFinishHint() {
+      if (!isElec) return;
+      const bVal = parseFloat(balInput.value);
+      const dVal = parseFloat(dailyInput.value);
+      if (!Number.isFinite(bVal) || bVal < 0 || !Number.isFinite(dVal) || dVal <= 0) {
+        meterFinishHint.replaceChildren(
+          el('div', { className: 'mut' }, 'Enter current balance and daily usage to preview the estimated finish date.')
+        );
+        return;
+      }
+      const fc = calcPurchaseFinishDates({ currentBalance: bVal, addedUnits: 0, dailyRate: dVal });
+      meterFinishHint.replaceChildren(
+        el('div', { className: 'finish-date-label' }, 'Estimated finish date'),
+        el('div', { className: 'finish-date-value', style: 'font-size:16px;' }, fdtFull(fc.meterFinishOn)),
+        el('div', { className: 'finish-date-sub' }, `About ${fc.totalDays} day(s) at ${r1(dVal)} kWh/day`)
+      );
+    }
+
+    if (isElec) {
+      balInput.addEventListener('input', updateMeterFinishHint);
+      dailyInput.addEventListener('input', updateMeterFinishHint);
+      updateMeterFinishHint();
+    }
+
     const form = el(
       'form',
       {
@@ -640,42 +688,25 @@ function openMeterModal(existing = null, defaultType = 'electricity') {
         )
       ),
       isElec
-        ? el(
-            'div',
-            { className: 'field-row' },
+        ? [
             el(
               'div',
-              { className: 'field' },
-              el('label', { for: 'm-bal' }, 'Current balance (kWh)'),
-              el('input', {
-                id: 'm-bal',
-                name: 'balance',
-                type: 'number',
-                step: '0.1',
-                min: '0',
-                required: true,
-                placeholder: 'e.g. 32.5',
-                className: 'input mono',
-                value: existing ? existing.balance_kwh : '',
-              })
+              { className: 'field-row' },
+              el(
+                'div',
+                { className: 'field' },
+                el('label', { for: 'm-bal' }, 'Current balance (kWh)'),
+                balInput
+              ),
+              el(
+                'div',
+                { className: 'field' },
+                el('label', { for: 'm-daily' }, 'Usual daily use (kWh)'),
+                dailyInput
+              )
             ),
-            el(
-              'div',
-              { className: 'field' },
-              el('label', { for: 'm-daily' }, 'Usual daily use (kWh)'),
-              el('input', {
-                id: 'm-daily',
-                name: 'daily_use',
-                type: 'number',
-                step: '0.1',
-                min: '0.1',
-                required: true,
-                placeholder: 'e.g. 5.5',
-                className: 'input mono',
-                value: existing ? existing.daily_use : '',
-              })
-            )
-          )
+            meterFinishHint,
+          ]
         : [
             el(
               'div',
@@ -1172,13 +1203,15 @@ function renderMeterCard(m, index = 0) {
   if (m.meter_no) metaParts.push(m.meter_no);
   metaParts.push(isElec ? `${m.daily_use} kWh/day` : `${m.used_m3} / ${m.monthly_use} m³`);
 
-  const detailText = isElec
-    ? (m.days_left < 1
-        ? `Under 1 day left · Finishes ${fdtFull(m.runs_out_on)}`
-        : `About ${r1(m.days_left)} days left · Finishes ${fdtFull(m.runs_out_on)}`)
-    : m.water_balance_m3 > 0
-      ? `Water credit ${m.water_balance_m3} m³ (~${m.water_days_left}d) · Finishes ${fdtFull(m.water_runs_out_on)} · Bill due ${fdt(m.due_on)}`
-      : `Projected bill ${gh(m.estimated_bill)} · Due ${fdt(m.due_on)} (${m.days_to_due} days)`;
+  const finishDateText = isElec
+    ? fdtFull(m.runs_out_on)
+    : (m.water_balance_m3 > 0 ? fdtFull(m.water_runs_out_on) : fdtFull(m.due_on));
+  const finishHeading = isElec || m.water_balance_m3 > 0 ? 'Estimated finish' : 'Next bill due';
+  const runwayText = isElec
+    ? (m.days_left < 1 ? 'Under 1 day left' : `~${r1(m.days_left)} days left`)
+    : (m.water_balance_m3 > 0
+        ? `~${m.water_days_left} days · Bill ${fdt(m.due_on)}`
+        : `${m.days_to_due} days · Est. ${gh(m.estimated_bill)}`);
 
   return el(
     'article',
@@ -1210,19 +1243,31 @@ function renderMeterCard(m, index = 0) {
       { className: 'track' },
       el('div', { className: `track-fill ${statusCls}`, style: `width:${pct}%` })
     ),
-    el('div', { className: 'meter-detail' }, detailText),
+    el(
+      'div',
+      { className: 'meter-forecast-row' },
+      el('div', {},
+        el('div', { className: 'meter-forecast-label' }, finishHeading),
+        el('div', { className: 'meter-forecast-val' }, finishDateText)
+      ),
+      el('div', {},
+        el('div', { className: 'meter-forecast-label' }, 'Runway'),
+        el('div', { className: 'meter-forecast-sub' }, runwayText)
+      )
+    ),
     el(
       'div',
       { className: 'meter-foot' },
-      el('div', { style: 'display:flex;gap:8px;' },
+      el('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;' },
         el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => openMeterDetailModal(m) }, 'Log reading'),
+        !isElec ? el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => openPayWaterModal(m) }, 'Pay bill') : null,
         el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => openMeterModal(m) }, 'Edit')
       ),
       el(
         'button',
         {
           type: 'button',
-          className: 'btn btn-sm',
+          className: 'btn btn-secondary btn-sm',
           onclick: () => {
             S.buyUtility = m.type;
             S.buyMeterId = m.id;
@@ -1343,16 +1388,34 @@ function viewOverview() {
     projected_water_bill_ghs: 0,
   };
 
-  const elecCount = S.meters.filter((m) => m.type === 'electricity').length;
-  const waterCount = S.meters.filter((m) => m.type === 'water').length;
+  const elecMeters = S.meters.filter((m) => m.type === 'electricity');
+  const waterMeters = S.meters.filter((m) => m.type === 'water');
+  const elecCount = elecMeters.length;
+  const waterCount = waterMeters.length;
+  const soonestElec = elecMeters.slice().sort((a, b) => a.days_left - b.days_left)[0] || null;
+  const soonestWater = waterMeters.slice().sort((a, b) => a.days_to_due - b.days_to_due)[0] || null;
 
   const kpis = el(
     'section',
     { className: 'kpi-grid' },
     [
       { label: 'Spent this month', value: gh(sum.this_month_ghs), sub: `Last month: ${gh(sum.prev_month_ghs)}` },
-      { label: 'Prepaid power balance', value: `${r1(sum.total_balance_kwh)} kWh`, sub: `${elecCount} meter(s) · ${r1(sum.total_daily_kwh)} kWh/day` },
-      { label: 'Projected water bill', value: gh(sum.projected_water_bill_ghs), sub: `${waterCount} water meter(s) tracked` },
+      {
+        label: 'Prepaid power balance',
+        value: `${r1(sum.total_balance_kwh)} kWh`,
+        sub: soonestElec
+          ? `Finishes ${fdt(soonestElec.runs_out_on)} · ${elecCount} meter(s)`
+          : `${elecCount} meter(s) · ${r1(sum.total_daily_kwh)} kWh/day`,
+      },
+      {
+        label: 'Projected water bill',
+        value: gh(sum.projected_water_bill_ghs),
+        sub: soonestWater
+          ? (soonestWater.water_balance_m3 > 0
+              ? `Credit finishes ${fdt(soonestWater.water_runs_out_on)}`
+              : `Due ${fdt(soonestWater.due_on)} · ${waterCount} meter(s)`)
+          : `${waterCount} water meter(s) tracked`,
+      },
       { label: 'Attention needed', value: String(S.alertFeed.length), sub: S.alertFeed.length ? 'Actionable meter warnings' : 'All meters healthy' },
     ].map((k, idx) =>
       el(
@@ -1379,78 +1442,70 @@ function viewOverview() {
         )
       );
 
-  const alertsPanel = el(
-    'div',
+  const recentPanel = el(
+    'aside',
     { className: 'panel anim-stagger', style: '--i:2' },
     el(
       'div',
       { className: 'panel-head' },
-      el('h3', { className: 'panel-title' }, 'Alerts & reminders'),
-      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => { S.tab = 'settings'; render(); } }, 'Thresholds')
-    ),
-    S.alertFeed.length
-      ? el(
-          'div',
-          { className: 'alert-list' },
-          S.alertFeed.map((a) =>
-            el(
-              'div',
-              { className: 'alert-row' },
-              el(
-                'div',
-                {},
-                el('div', { className: 'alert-title' }, a.title),
-                el('div', { className: 'alert-msg' }, a.message)
-              ),
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'btn btn-secondary btn-sm',
-                  onclick: () => {
-                    if (a.type === 'electricity') {
-                      S.buyMeterId = a.meter_id;
-                      S.tab = 'buy';
-                    } else {
-                      S.tab = 'water';
-                    }
-                    render();
-                  },
-                },
-                a.type === 'electricity' ? 'Buy' : 'View'
-              )
-            )
-          )
-        )
-      : el('p', { className: 'mut', style: 'margin:0;' }, 'No low-credit or due-bill warnings right now.')
-  );
-
-  const recentPanel = el(
-    'div',
-    { className: 'panel anim-stagger', style: '--i:3' },
-    el(
-      'div',
-      { className: 'panel-head' },
       el('h3', { className: 'panel-title' }, 'Recent purchases'),
-      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => { S.tab = 'usage'; render(); } }, 'View all')
+      S.purchases.length
+        ? el('button', {
+            type: 'button',
+            className: 'btn btn-ghost btn-sm',
+            onclick: () => downloadLedgerCsv(S.purchases),
+          }, 'Download CSV')
+        : null
     ),
     S.purchases.length
       ? el(
           'div',
           { className: 'alert-list' },
-          S.purchases.slice(0, 5).map((p) =>
-            el(
+          S.purchases.slice(0, 6).map((p) => {
+            const finishMeta = p.estimated_finish_on ? ` · Finishes ${fdt(p.estimated_finish_on)}` : '';
+            const isConfirming = S.confirmDeletePurchaseId === p.id;
+            return el(
               'div',
               { className: 'alert-row' },
               el(
                 'div',
-                {},
-                el('div', { className: 'alert-title' }, p.meter_name),
-                el('div', { className: 'alert-msg' }, `${fdt(p.created_at)} · ${p.meter_type === 'electricity' ? `${r1(p.units)} kWh` : `${p.units} m³`}`)
+                { style: 'min-width:0;' },
+                el('div', { className: 'alert-title' }, `${p.meter_name} · ${gh(p.amount_ghs)}`),
+                el('div', { className: 'alert-msg' }, `${fdt(p.created_at)} · ${p.meter_type === 'electricity' ? `${r1(p.units)} kWh` : `${p.units} m³`}${finishMeta}`)
               ),
-              el('span', { className: 'mono', style: 'font-weight:600;' }, gh(p.amount_ghs))
-            )
-          )
+              isConfirming
+                ? el('div', { style: 'display:flex;gap:6px;flex-shrink:0;' },
+                    el('button', {
+                      type: 'button',
+                      className: 'btn btn-danger btn-sm',
+                      onclick: async () => {
+                        await api(`/purchases/${p.id}`, { method: 'DELETE' });
+                        S.confirmDeletePurchaseId = null;
+                        await refreshWorkspace();
+                        toast('Entry removed');
+                        render();
+                      },
+                    }, 'Confirm'),
+                    el('button', {
+                      type: 'button',
+                      className: 'btn btn-secondary btn-sm',
+                      onclick: () => { S.confirmDeletePurchaseId = null; render(); },
+                    }, 'Cancel')
+                  )
+                : el('div', { style: 'display:flex;gap:4px;flex-shrink:0;' },
+                    el('button', {
+                      type: 'button',
+                      className: 'btn btn-ghost btn-sm',
+                      onclick: () => openEditPurchaseModal(p),
+                    }, 'Edit'),
+                    el('button', {
+                      type: 'button',
+                      className: 'btn btn-ghost btn-sm',
+                      onclick: () => { S.confirmDeletePurchaseId = p.id; render(); },
+                    }, 'Remove')
+                  )
+            );
+          })
         )
       : el('p', { className: 'mut', style: 'margin:0;' }, 'No purchases recorded yet.')
   );
@@ -1468,12 +1523,11 @@ function viewOverview() {
         el(
           'div',
           { className: 'section-head' },
-          el('h2', { className: 'section-title' }, 'Your meters'),
-          el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => { S.tab = 'buy'; render(); } }, 'Quick top-up')
+          el('h2', { className: 'section-title' }, 'Your meters')
         ),
         metersSection
       ),
-      el('aside', { className: 'stack' }, alertsPanel, recentPanel)
+      recentPanel
     )
   );
 }
@@ -1728,76 +1782,7 @@ function viewBuy() {
         )
       );
 
-  const waterMeters = S.meters.filter((m) => m.type === 'water');
-  const buySide = el(
-    'div',
-    { className: 'stack' },
-    el(
-      'div',
-      { className: 'panel' },
-      el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
-        el('h3', { className: 'panel-title' }, isElec ? 'Electricity Tariff' : 'Water Tariff'),
-        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: openTariffModal }, 'Customize')
-      ),
-      activeBands.length === 1
-        ? el('div', { className: 'meter-metric', style: 'margin:4px 0 8px;' },
-            el('span', { className: 'meter-metric-val' }, gh(primaryRate)),
-            el('span', { className: 'meter-metric-unit' }, `per ${unitLabel}`)
-          )
-        : el('div', { style: 'margin-bottom:10px;' },
-            activeBands.map((b) =>
-              el('div', { className: 'band-row' },
-                el('span', {}, `${b.band_from}–${b.band_to == null ? '∞' : b.band_to} ${unitLabel}`),
-                el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(b.rate_ghs)}/${unitLabel}`)
-              )
-            )
-          ),
-      S.tariffs.note ? el('p', { className: 'mut', style: 'margin:0;' }, S.tariffs.note) : null
-    ),
-    el(
-      'div',
-      { className: 'panel' },
-      el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
-        el('h3', { className: 'panel-title' }, 'Finish Date Planner'),
-        el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: () => { S.tab = 'forecast'; render(); } }, 'Open tab')
-      ),
-      el('p', { className: 'mut', style: 'margin:0;' }, 'View when every electricity and water top-up finishes across all household meters.')
-    ),
-    el(
-      'div',
-      { className: 'panel' },
-      el('h3', { className: 'panel-title', style: 'margin-bottom:12px;' }, 'Settle monthly GWCL bills'),
-      waterMeters.length
-        ? el(
-            'div',
-            { className: 'alert-list' },
-            waterMeters.map((m) =>
-              el(
-                'div',
-                { className: 'alert-row' },
-                el(
-                  'div',
-                  {},
-                  el('div', { className: 'alert-title' }, m.name),
-                  el('div', { className: 'alert-msg' }, `Est. ${gh(m.estimated_bill)} · Due ${fdt(m.due_on)}`)
-                ),
-                el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'btn btn-secondary btn-sm',
-                    onclick: () => openPayWaterModal(m),
-                  },
-                  'Mark paid'
-                )
-              )
-            )
-          )
-        : el('p', { className: 'mut', style: 'margin:0;' }, 'No water meters configured.')
-    )
-  );
-
-  return el('div', { className: 'grid-main-side anim-enter' }, buyForm, buySide);
+  return el('div', { className: 'buy-single anim-enter' }, buyForm);
 }
 
 function viewForecast() {
@@ -1830,7 +1815,7 @@ function viewForecast() {
     type: 'number',
     step: isElec ? '0.1' : '0.01',
     min: '0.1',
-    className: 'input input-lg',
+    className: 'input mono',
     placeholder: isUnitsMode ? `0.0 ${unitLabel}` : '0.00 GH₵',
     value: S.forecastValue,
   });
@@ -1926,36 +1911,36 @@ function viewForecast() {
 
   const banner = el(
     'section',
-    { className: 'finish-banner' },
-    el('div', { className: 'panel-head', style: 'margin-bottom:14px;' },
+    { className: 'finish-hero' },
+    el('div', { className: 'finish-hero-head' },
       el('div', {},
-        el('h2', { className: 'panel-title', style: 'font-size:20px;' }, 'Electricity & Water Finish Dates'),
-        el('div', { className: 'meta-line' }, 'Know the exact date each top-up finishes based on your household burn rate')
+        el('h2', { className: 'finish-hero-title' }, 'Electricity & Water Finish Dates'),
+        el('div', { className: 'finish-hero-sub' }, 'Live run-out dates based on your household balance and daily burn rate')
       ),
-      el('button', { type: 'button', className: 'btn btn-sm', onclick: () => { S.tab = 'buy'; render(); } }, 'Buy credit')
+      el('button', { type: 'button', className: 'btn btn-sm finish-hero-cta', onclick: () => { S.tab = 'buy'; render(); } }, 'Buy credit')
     ),
-    el('div', { className: 'kpi-grid', style: 'margin-bottom:0;' },
-      el('div', { className: 'kpi-cell' },
-        el('div', { className: 'kpi-label' }, 'Next electricity finish'),
-        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, soonestElec ? fdtFull(soonestElec.runs_out_on) : 'No ECG meter'),
-        el('div', { className: 'kpi-sub' }, soonestElec ? `${soonestElec.name} · ~${r1(soonestElec.days_left)} days left` : 'Add an electricity meter')
+    el('div', { className: 'finish-hero-strip' },
+      el('div', { className: 'finish-hero-col' },
+        el('div', { className: 'finish-hero-label' }, 'Next electricity finish'),
+        el('div', { className: 'finish-hero-val' }, soonestElec ? fdtFull(soonestElec.runs_out_on) : 'No ECG meter'),
+        el('div', { className: 'finish-hero-meta' }, soonestElec ? `${soonestElec.name} · ~${r1(soonestElec.days_left)}d left` : 'Add an electricity meter')
       ),
-      el('div', { className: 'kpi-cell' },
-        el('div', { className: 'kpi-label' }, 'Next water credit finish'),
-        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, soonestWaterCredit ? fdtFull(soonestWaterCredit.water_runs_out_on) : (soonestWaterDue ? fdtFull(soonestWaterDue.due_on) : 'No water meter')),
-        el('div', { className: 'kpi-sub' }, soonestWaterCredit
-          ? `${soonestWaterCredit.name} · ~${soonestWaterCredit.water_days_left} days left`
-          : (soonestWaterDue ? `Next GWCL due date · ${soonestWaterDue.days_to_due}d` : 'Add a water meter'))
+      el('div', { className: 'finish-hero-col' },
+        el('div', { className: 'finish-hero-label' }, 'Next water finish'),
+        el('div', { className: 'finish-hero-val' }, soonestWaterCredit ? fdtFull(soonestWaterCredit.water_runs_out_on) : (soonestWaterDue ? fdtFull(soonestWaterDue.due_on) : 'No water meter')),
+        el('div', { className: 'finish-hero-meta' }, soonestWaterCredit
+          ? `${soonestWaterCredit.name} · ~${soonestWaterCredit.water_days_left}d left`
+          : (soonestWaterDue ? `Next GWCL due · ${soonestWaterDue.days_to_due}d` : 'Add a water meter'))
       ),
-      el('div', { className: 'kpi-cell' },
-        el('div', { className: 'kpi-label' }, 'Daily electricity burn'),
-        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, `${r1(elecMeters.reduce((s, m) => s + Number(m.daily_use || 0), 0))} kWh/d`),
-        el('div', { className: 'kpi-sub' }, `${elecMeters.length} electricity meter(s)`)
+      el('div', { className: 'finish-hero-col' },
+        el('div', { className: 'finish-hero-label' }, 'Daily electricity burn'),
+        el('div', { className: 'finish-hero-val' }, `${r1(elecMeters.reduce((s, m) => s + Number(m.daily_use || 0), 0))} kWh/d`),
+        el('div', { className: 'finish-hero-meta' }, `${elecMeters.length} electricity meter(s)`)
       ),
-      el('div', { className: 'kpi-cell' },
-        el('div', { className: 'kpi-label' }, 'Daily water burn'),
-        el('div', { className: 'kpi-value', style: 'font-size:20px;' }, `${r2(waterMeters.reduce((s, m) => s + getMeterDailyRate(m), 0))} m³/d`),
-        el('div', { className: 'kpi-sub' }, `${waterMeters.length} water meter(s)`)
+      el('div', { className: 'finish-hero-col' },
+        el('div', { className: 'finish-hero-label' }, 'Daily water burn'),
+        el('div', { className: 'finish-hero-val' }, `${r2(waterMeters.reduce((s, m) => s + getMeterDailyRate(m), 0))} m³/d`),
+        el('div', { className: 'finish-hero-meta' }, `${waterMeters.length} water meter(s)`)
       )
     )
   );
@@ -1963,7 +1948,7 @@ function viewForecast() {
   const calculatorPanel = el(
     'div',
     { className: 'panel' },
-    el('div', { className: 'panel-head' },
+    el('div', { className: 'panel-head', style: 'margin-bottom:12px;' },
       el('div', {},
         el('h2', { className: 'panel-title' }, 'Finish Date Calculator'),
         el('div', { className: 'meta-line' }, 'Test any top-up amount to see the exact date it runs out')
@@ -1992,7 +1977,7 @@ function viewForecast() {
       )
     ),
     el('div', { className: 'field-row' },
-      el('div', { className: 'field' },
+      el('div', { className: 'field', style: 'margin-bottom:12px;' },
         el('label', { for: 'fc-meter' }, 'Meter'),
         el('select', {
           id: 'fc-meter',
@@ -2007,39 +1992,41 @@ function viewForecast() {
             el('option', { value: m.id, selected: selectedMeter && String(m.id) === String(selectedMeter.id) },
               isElec ? `${m.name} (${m.balance_kwh} kWh)` : `${m.name} (${m.water_balance_m3 || 0} m³)`)
           ),
-          el('option', { value: 'custom', selected: !selectedMeter }, 'Custom estimate (no meter balance)')
+          el('option', { value: 'custom', selected: !selectedMeter }, 'Custom estimate')
         )
       ),
-      el('div', { className: 'field' },
+      el('div', { className: 'field', style: 'margin-bottom:12px;' },
+        el('label', { for: 'fc-date' }, 'Purchase start date'),
+        startInput
+      )
+    ),
+    el('div', { className: 'field-row', style: 'align-items:end;' },
+      el('div', { className: 'field', style: 'margin-bottom:10px;' },
+        el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;' },
+          el('label', { for: 'fc-amt', style: 'margin:0;white-space:nowrap;' }, isUnitsMode ? `Units (${unitLabel})` : 'Top-up amount'),
+          el('div', { className: 'seg' },
+            el('button', { type: 'button', className: !isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'c'; render(); } }, 'GH₵'),
+            el('button', { type: 'button', className: isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'u'; render(); } }, unitLabel)
+          )
+        ),
+        amtInput
+      ),
+      el('div', { className: 'field', style: 'margin-bottom:10px;' },
         el('label', { for: 'fc-rate' }, `Daily usage (${unitLabel}/day)`),
         rateInput
       )
     ),
-    el('div', { className: 'field' },
-      el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;' },
-        el('label', { for: 'fc-amt', style: 'margin:0;' }, isUnitsMode ? `Units (${unitLabel})` : 'Purchase amount (GH₵)'),
-        el('div', { className: 'seg' },
-          el('button', { type: 'button', className: !isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'c'; render(); } }, 'GH₵'),
-          el('button', { type: 'button', className: isUnitsMode ? 'on' : '', onclick: () => { S.forecastMode = 'u'; render(); } }, unitLabel)
-        )
-      ),
-      amtInput,
-      el('div', { className: 'preset-row' },
-        (isUnitsMode
-          ? (isElec ? [20, 40, 60, 100] : [2, 5, 8, 12])
-          : [20, 50, 100, 200]
-        ).map((v) =>
-          el('button', {
-            type: 'button',
-            className: 'preset-btn',
-            onclick: () => { amtInput.value = v; updateForecastCalc(); },
-          }, isUnitsMode ? `${v} ${unitLabel}` : `GH₵ ${v}`)
-        )
+    el('div', { className: 'preset-row', style: 'margin-top:0;margin-bottom:12px;' },
+      (isUnitsMode
+        ? (isElec ? [20, 40, 60, 100] : [2, 5, 8, 12])
+        : [20, 50, 100, 200]
+      ).map((v) =>
+        el('button', {
+          type: 'button',
+          className: 'preset-btn',
+          onclick: () => { amtInput.value = v; updateForecastCalc(); },
+        }, isUnitsMode ? `${v} ${unitLabel}` : `GH₵ ${v}`)
       )
-    ),
-    el('div', { className: 'field' },
-      el('label', { for: 'fc-date' }, 'Purchase start date'),
-      startInput
     ),
     previewBox,
     errEl,
@@ -2093,7 +2080,9 @@ function viewForecast() {
         el('h2', { className: 'panel-title' }, 'Purchase Finish Date Log'),
         el('div', { className: 'meta-line' }, 'Finish dates computed for every electricity & water purchase')
       ),
-      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => { S.tab = 'usage'; render(); } }, 'Open full ledger')
+      S.purchases.length
+        ? el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: () => downloadLedgerCsv(S.purchases) }, 'Download CSV')
+        : null
     ),
     S.purchases.length
       ? el('div', { className: 'table-wrap' },
@@ -2137,136 +2126,6 @@ function viewForecast() {
   );
 }
 
-function viewWater() {
-  const waterMeters = S.meters.filter((m) => m.type === 'water');
-  const waterBands = S.tariffs.water || [];
-
-  const cards = waterMeters.length
-    ? el(
-        'div',
-        { className: 'stack' },
-        waterMeters.map((m, idx) => {
-          const pct = Math.min(100, Math.max(4, (m.used_m3 / Math.max(m.monthly_use, 0.1)) * 100));
-          const statusCls = STATUS_CLS[m.status] || 'g';
-          const statusLabel = STATUS_LABELS.water[m.status] || 'On track';
-          const errEl = el('p', { className: 'err-text', role: 'alert' });
-          const usedInput = el('input', {
-            id: `w-used-${m.id}`,
-            type: 'number',
-            step: '0.1',
-            min: '0',
-            className: 'input mono',
-            value: m.used_m3,
-          });
-          const saveBtn = el('button', { type: 'submit', className: 'btn' }, 'Save reading');
-
-          return el(
-            'form',
-            {
-              className: 'panel anim-stagger',
-              style: `--i:${idx}`,
-              onsubmit: async (e) => {
-                e.preventDefault();
-                errEl.textContent = '';
-                saveBtn.disabled = true;
-                try {
-                  await api(`/meters/${m.id}/readings`, {
-                    method: 'POST',
-                    body: { value: parseFloat(usedInput.value) || 0, note: 'Water reading update' },
-                  });
-                  await refreshWorkspace();
-                  toast('Water reading updated');
-                  render();
-                } catch (err) {
-                  errEl.textContent = err.message;
-                  saveBtn.disabled = false;
-                }
-              },
-            },
-            el(
-              'div',
-              { className: 'panel-head' },
-              el('div', { className: 'panel-title-wrap' },
-                el('span', { className: 'utility-mark water' }, icon('drop', 18)),
-                el('div', {},
-                  el('h3', { className: 'panel-title' }, m.name),
-                  el('div', { className: 'meta-line' }, `${m.meter_no ? m.meter_no + ' · ' : ''}Usual ${m.monthly_use} m³/month · Pace ${m.pace_m3 ?? m.monthly_use} m³ · Due ${fdt(m.due_on)}`)
-                )
-              ),
-              el('span', { className: `status-label status-${statusCls}` }, statusLabel)
-            ),
-            el(
-              'div',
-              { className: 'meter-metric' },
-              el('span', { className: 'meter-metric-val' }, gh(m.bill_so_far)),
-              el('span', { className: 'meter-metric-unit' }, `accrued (${m.used_m3} m³) · Est. full month ${gh(m.estimated_bill)}`)
-            ),
-            el('div', { className: 'track' }, el('div', { className: `track-fill ${statusCls}`, style: `width:${pct}%` })),
-            el(
-              'div',
-              { style: 'margin:18px 0;padding-top:14px;border-top:1px solid var(--line);' },
-              el('div', { className: 'mut', style: 'margin-bottom:8px;font-weight:600;' }, 'Current month tiered band breakdown'),
-              (m.breakdown || []).map((b) =>
-                el(
-                  'div',
-                  { className: 'band-row' },
-                  el('span', {}, `${b.band_from}–${b.band_to == null ? '∞' : b.band_to} m³ (${gh(b.rate_ghs)}/m³)`),
-                  el('span', { className: 'mono' }, `${b.units_m3} m³ · ${gh(b.subtotal_ghs)}`)
-                )
-              )
-            ),
-            el(
-              'div',
-              { className: 'field-row', style: 'align-items:end;margin-top:14px;' },
-              el('div', { className: 'field', style: 'margin-bottom:0;' },
-                el('label', { for: `w-used-${m.id}` }, 'Update used this month (m³)'),
-                usedInput
-              ),
-              el('div', { style: 'display:flex;gap:10px;' },
-                saveBtn,
-                el('button', {
-                  type: 'button',
-                  className: 'btn btn-secondary',
-                  onclick: () => openPayWaterModal(m),
-                }, 'Mark paid')
-              )
-            ),
-            errEl
-          );
-        })
-      )
-    : el(
-        'div',
-        { className: 'panel empty-box' },
-        el('h3', {}, 'No water meters yet'),
-        el('p', { className: 'mut', style: 'margin:0 0 16px;' }, 'Add a GWCL water meter to forecast tiered monthly bills.'),
-        el('button', { type: 'button', className: 'btn', onclick: () => openMeterModal(null, 'water') }, 'Add water meter')
-      );
-
-  const tariffPanel = el(
-    'aside',
-    { className: 'panel anim-stagger', style: '--i:1' },
-    el('div', { className: 'panel-head', style: 'margin-bottom:8px;' },
-      el('h3', { className: 'panel-title' }, 'GWCL Tiered Tariffs'),
-      el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: openTariffModal }, 'Customize')
-    ),
-    el('p', { className: 'mut', style: 'margin:0 0 14px;' }, 'Each band charges only the cubic metres used inside that tier.'),
-    waterBands.map((b) =>
-      el(
-        'div',
-        { className: 'band-row' },
-        el('div', {},
-          el('div', { style: 'font-weight:600;' }, `${b.band_from} to ${b.band_to == null ? 'above' : b.band_to + ' m³'}`),
-          b.note ? el('div', { className: 'mut' }, b.note) : null
-        ),
-        el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(b.rate_ghs)}/m³`)
-      )
-    )
-  );
-
-  return el('div', { className: 'grid-main-side anim-enter' }, cards, tariffPanel);
-}
-
 function downloadLedgerCsv(rows) {
   const header = ['Date', 'Meter', 'Type', 'Units', 'Amount_GHS', 'Days_Lasted', 'Estimated_Finish_Date', 'Note'];
   const lines = [header.join(',')];
@@ -2285,183 +2144,6 @@ function downloadLedgerCsv(rows) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-}
-
-function viewUsage() {
-  const sum = S.usageSummary || { this_month_ghs: 0, this_month_electricity_ghs: 0, this_month_water_ghs: 0, series: [] };
-
-  const filterRows = () => S.purchases.filter((p) => {
-    if (S.ledgerType !== 'all' && p.meter_type !== S.ledgerType) return false;
-    if (S.ledgerSearch.trim()) {
-      const q = S.ledgerSearch.trim().toLowerCase();
-      const match = p.meter_name.toLowerCase().includes(q)
-        || (p.meter_no || '').toLowerCase().includes(q)
-        || (p.note || '').toLowerCase().includes(q);
-      if (!match) return false;
-    }
-    return true;
-  });
-
-  const chartPanel = el(
-    'div',
-    { className: 'panel', style: 'margin-bottom:20px;' },
-    el(
-      'div',
-      { className: 'panel-head' },
-      el('div', {},
-        el('h2', { className: 'panel-title' }, '6-Month Utility Spend'),
-        el('div', { className: 'meta-line' }, `This month: ${gh(sum.this_month_ghs)} · Electricity ${gh(sum.this_month_electricity_ghs)} · Water ${gh(sum.this_month_water_ghs)}`)
-      )
-    ),
-    renderSpendChart(sum.series)
-  );
-
-  const searchInput = el('input', {
-    type: 'search',
-    className: 'input',
-    style: 'max-width:260px;',
-    placeholder: 'Search meter or receipt note...',
-    value: S.ledgerSearch,
-    oninput: (e) => {
-      S.ledgerSearch = e.target.value;
-      renderLedgerBody();
-    },
-  });
-
-  const tbody = el('tbody');
-  const countLabel = el('div', { className: 'mut' });
-
-  function renderLedgerBody() {
-    const rows = filterRows();
-    countLabel.textContent = `${rows.length} transaction(s)`;
-    if (!rows.length) {
-      tbody.replaceChildren(
-        el('tr', {}, el('td', { colspan: 7, className: 'mut', style: 'text-align:center;padding:24px;' }, 'No matching transactions found.'))
-      );
-      return;
-    }
-
-    tbody.replaceChildren(
-      ...rows.map((p) => {
-        const isConfirming = S.confirmDeletePurchaseId === p.id;
-        return el(
-          'tr',
-          {},
-          el('td', { className: 'mono' }, fdt(p.created_at)),
-          el('td', {},
-            el('div', { style: 'font-weight:500;color:var(--ink);' }, p.meter_name),
-            p.note ? el('div', { className: 'mut' }, p.note) : null
-          ),
-          el('td', {}, p.meter_type === 'electricity' ? 'Electricity' : 'Water'),
-          el('td', { className: 'num mono' }, p.meter_type === 'electricity' ? `${r1(p.units)} kWh` : `${p.units} m³`),
-          el('td', { className: 'num mono', style: 'font-weight:600;color:var(--ink);' }, gh(p.amount_ghs)),
-          el('td', { className: 'mono' },
-            p.estimated_finish_on
-              ? el('div', {},
-                  el('div', { style: 'font-weight:600;color:var(--accent-text);' }, fdtFull(p.estimated_finish_on)),
-                  el('div', { className: 'mut' }, `${p.days_lasted}d`)
-                )
-              : '—'
-          ),
-          el(
-            'td',
-            { className: 'num' },
-            isConfirming
-              ? el('span', { style: 'display:inline-flex;gap:6px;' },
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-danger btn-sm',
-                    onclick: async () => {
-                      await api(`/purchases/${p.id}`, { method: 'DELETE' });
-                      S.confirmDeletePurchaseId = null;
-                      await refreshWorkspace();
-                      toast('Entry removed');
-                      render();
-                    },
-                  }, 'Confirm'),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-secondary btn-sm',
-                    onclick: () => { S.confirmDeletePurchaseId = null; renderLedgerBody(); },
-                  }, 'Cancel')
-                )
-              : el('span', { style: 'display:inline-flex;gap:6px;' },
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-secondary btn-sm',
-                    onclick: () => openEditPurchaseModal(p),
-                  }, 'Edit'),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn btn-ghost btn-sm',
-                    onclick: () => { S.confirmDeletePurchaseId = p.id; renderLedgerBody(); },
-                  }, 'Remove')
-                )
-          )
-        );
-      })
-    );
-  }
-
-  renderLedgerBody();
-
-  const ledgerPanel = el(
-    'div',
-    { className: 'panel' },
-    el(
-      'div',
-      { className: 'panel-head', style: 'flex-wrap:wrap;' },
-      el('div', {},
-        el('h2', { className: 'panel-title' }, 'Purchase & Payment Ledger'),
-        countLabel
-      ),
-      el(
-        'div',
-        { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:10px;' },
-        searchInput,
-        el(
-          'div',
-          { className: 'seg' },
-          ['all', 'electricity', 'water'].map((t) =>
-            el('button', {
-              type: 'button',
-              className: S.ledgerType === t ? 'on' : '',
-              onclick: () => { S.ledgerType = t; render(); },
-            }, t === 'all' ? 'All' : t === 'electricity' ? 'Electricity' : 'Water')
-          )
-        ),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-secondary btn-sm',
-          onclick: () => downloadLedgerCsv(filterRows()),
-        }, 'Download CSV')
-      )
-    ),
-    el(
-      'div',
-      { className: 'table-wrap' },
-      el(
-        'table',
-        { className: 'ledger-table' },
-        el(
-          'thead',
-          {},
-          el('tr', {},
-            el('th', {}, 'Date'),
-            el('th', {}, 'Meter'),
-            el('th', {}, 'Utility'),
-            el('th', { className: 'num' }, 'Units'),
-            el('th', { className: 'num' }, 'Amount'),
-            el('th', {}, 'Finish Date'),
-            el('th', { className: 'num' }, 'Action')
-          )
-        ),
-        tbody
-      )
-    )
-  );
-
-  return el('div', { className: 'anim-enter' }, chartPanel, ledgerPanel);
 }
 
 function viewSettings() {
@@ -2661,60 +2343,26 @@ function viewSettings() {
       )
     : null;
 
-  const installCard = !S.isStandalone
-    ? el(
-        'div',
-        { className: 'panel' },
-        el(
-          'div',
-          { className: 'install-showcase', style: 'margin-bottom:14px;' },
-          brandLogo('logo-lg'),
-          el('div', {},
-            el('h2', { className: 'panel-title' }, 'Install Kanea on your phone'),
-            el('div', { className: 'mut' }, 'Add the Adinkrahene app icon to your home screen for one-tap access.')
-          )
-        ),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-full',
-          onclick: triggerInstall,
-        }, icon('download', 16), el('span', {}, S.isIOS ? 'Add to Home Screen (iOS)' : 'Add to Home Screen'))
-      )
-    : null;
-
-  const alertLogCard = el(
+  const elecRate = S.tariffs.electricity && S.tariffs.electricity[0] ? S.tariffs.electricity[0].rate_ghs : 0;
+  const waterRate = S.tariffs.water && S.tariffs.water[0] ? S.tariffs.water[0].rate_ghs : 0;
+  const tariffsCard = el(
     'div',
     { className: 'panel' },
-    el('div', { className: 'panel-head' },
-      el('h2', { className: 'panel-title' }, 'Alert log'),
-      el('div', { style: 'display:flex;gap:8px;' },
-        S.alertHistory.length
-          ? el('button', {
-              type: 'button',
-              className: 'btn btn-ghost btn-sm',
-              onclick: async () => {
-                await api('/alerts/history/read', { method: 'POST' });
-                await refreshWorkspace();
-                toast('Marked alerts read');
-                render();
-              },
-            }, 'Mark read')
-          : null,
-        el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onclick: openTariffModal }, 'Customize tariffs')
-      )
+    el('div', { className: 'panel-head', style: 'margin-bottom:10px;' },
+      el('div', {},
+        el('h2', { className: 'panel-title' }, 'Utility tariff rates'),
+        el('div', { className: 'meta-line' }, S.tariffs.is_custom ? 'Custom household rates active' : 'PURC benchmark rates')
+      ),
+      el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onclick: openTariffModal }, 'Customize')
     ),
-    S.alertHistory.length
-      ? el('div', { className: 'alert-list' },
-          S.alertHistory.slice(0, 6).map((n) =>
-            el('div', { className: 'alert-row' },
-              el('div', {},
-                el('div', { className: 'alert-title' }, `${n.channel.toUpperCase()} · ${fdt(n.created_at)}`),
-                el('div', { className: 'alert-msg' }, n.message)
-              )
-            )
-          )
-        )
-      : el('p', { className: 'mut', style: 'margin:0;' }, 'No alerts dispatched yet.')
+    el('div', { className: 'band-row' },
+      el('span', {}, 'Electricity (ECG)'),
+      el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(elecRate)}/kWh`)
+    ),
+    el('div', { className: 'band-row' },
+      el('span', {}, 'Water (GWCL starting band)'),
+      el('span', { className: 'mono', style: 'font-weight:600;' }, `${gh(waterRate)}/m³`)
+    )
   );
 
   const metersList = el(
@@ -2780,8 +2428,8 @@ function viewSettings() {
   return el(
     'div',
     { className: 'grid-2 anim-enter' },
-    el('div', { className: 'stack' }, alertForm, profileForm, passwordForm),
-    el('div', { className: 'stack' }, installCard, metersList, alertLogCard)
+    el('div', { className: 'stack' }, profileForm, alertForm, passwordForm),
+    el('div', { className: 'stack' }, metersList, tariffsCard)
   );
 }
 
@@ -3020,20 +2668,40 @@ function renderShell() {
     { id: 'home', label: 'Overview', icon: 'home' },
     { id: 'buy', label: 'Buy Credit', icon: 'card' },
     { id: 'forecast', label: 'Finish Dates', icon: 'calendar' },
-    { id: 'water', label: 'Water & Tariffs', icon: 'drop' },
-    { id: 'usage', label: 'Usage & Ledger', icon: 'chart' },
     { id: 'settings', label: 'Settings', icon: 'sliders' },
   ];
 
+  if (!navItems.some((item) => item.id === S.tab)) {
+    S.tab = 'home';
+  }
+
   const isGuest = !S.user || S.user.is_guest;
+
+  const displayName = S.user ? S.user.name : 'Guest Household';
+  const initials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0].toUpperCase())
+    .join('') || 'KH';
 
   const sidebar = el(
     'aside',
-    { className: 'sidebar' },
+    { id: 'primary-nav', className: `sidebar ${S.navOpen ? 'open' : ''}` },
     el(
       'div',
       {},
-      el('div', { className: 'brand-mark' }, brandLogo('logo-md'), el('span', {}, 'Kanea')),
+      el(
+        'div',
+        { className: 'sidebar-head' },
+        el('div', { className: 'brand-mark' }, brandLogo('logo-md'), el('span', {}, 'Kanea')),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm drawer-close',
+          'aria-label': 'Close navigation',
+          onclick: () => { S.navOpen = false; render(); },
+        }, icon('close', 18))
+      ),
       el(
         'nav',
         { className: 'nav-list', 'aria-label': 'Primary' },
@@ -3043,7 +2711,7 @@ function renderShell() {
             {
               type: 'button',
               className: `nav-link ${S.tab === item.id ? 'on' : ''}`,
-              onclick: () => { S.tab = item.id; render(); },
+              onclick: () => { S.tab = item.id; S.navOpen = false; render(); },
             },
             icon(item.icon, 17),
             el('span', {}, item.label)
@@ -3054,23 +2722,16 @@ function renderShell() {
     el(
       'div',
       { className: 'sidebar-foot' },
-      !S.isStandalone
-        ? el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-secondary btn-sm btn-full',
-              onclick: triggerInstall,
-            },
-            icon('download', 15),
-            el('span', {}, 'Add to Home Screen')
-          )
-        : null,
       el(
         'div',
-        { className: 'user-meta' },
-        el('div', { className: 'user-name' }, S.user ? S.user.name : 'Guest Household'),
-        el('div', { className: 'user-sub' }, isGuest ? 'Guest session' : (S.user.email || S.user.phone || 'Signed in'))
+        { className: 'user-row' },
+        el('div', { className: 'user-avatar', 'aria-hidden': 'true' }, initials),
+        el(
+          'div',
+          { className: 'user-meta' },
+          el('div', { className: 'user-name' }, displayName),
+          el('div', { className: 'user-sub' }, isGuest ? 'Guest session' : (S.user.email || S.user.phone || 'Signed in'))
+        )
       ),
       el(
         'div',
@@ -3080,13 +2741,14 @@ function renderShell() {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
-              onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
+              onclick: () => { S.navOpen = false; S.authMode = 'register'; S.screen = 'auth'; render(); },
             }, 'Sign in')
           : el('button', {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
               style: 'flex:1;',
               onclick: async () => {
+                S.navOpen = false;
                 if (window.KaneaFirebase) {
                   await window.KaneaFirebase.signOutFirebase().catch(() => {});
                 }
@@ -3107,27 +2769,34 @@ function renderShell() {
     )
   );
 
+  const drawerBackdrop = el('div', {
+    className: `drawer-backdrop ${S.navOpen ? 'open' : ''}`,
+    'aria-hidden': S.navOpen ? 'false' : 'true',
+    onclick: () => { S.navOpen = false; render(); },
+  });
+
   const topbar = el(
     'header',
     { className: 'topbar' },
-    el('div', { className: 'topbar-brand-mobile' }, brandLogo('logo-sm'), el('span', { className: 'topbar-title' }, 'Kanea')),
+    el(
+      'div',
+      { className: 'topbar-brand-mobile' },
+      el('button', {
+        type: 'button',
+        className: 'mobile-menu-btn',
+        'aria-label': S.navOpen ? 'Close navigation' : 'Open navigation',
+        'aria-expanded': String(Boolean(S.navOpen)),
+        'aria-controls': 'primary-nav',
+        onclick: () => { S.navOpen = !S.navOpen; render(); },
+      }, icon('menu', 18)),
+      brandLogo('logo-sm'),
+      el('span', { className: 'topbar-title' }, TAB_TITLES[S.tab] || 'Kanea')
+    ),
     el('div', { className: 'topbar-title desktop-only' }, TAB_TITLES[S.tab] || 'Kanea'),
     el('div', { className: 'topbar-mid' }, `${fdt(Date.now())} · ${S.meters.length} active meter(s)`),
     el(
       'div',
       { className: 'topbar-actions' },
-      !S.isStandalone
-        ? el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-secondary btn-sm',
-              onclick: triggerInstall,
-            },
-            icon('download', 15),
-            el('span', {}, 'Add App')
-          )
-        : null,
       el(
         'button',
         {
@@ -3148,32 +2817,10 @@ function renderShell() {
       )
     : null;
 
-  const guestStrip = isGuest
-    ? el(
-        'div',
-        { className: 'guest-strip' },
-        el('div', { className: 'guest-strip-text' },
-          el('strong', {}, 'Guest session'),
-          ' — add your meters and track top-ups right away, or create a free account to save across devices and enable SMS alerts.'
-        ),
-        el(
-          'div',
-          { style: 'display:flex;gap:8px;flex-shrink:0;' },
-          el('button', {
-            type: 'button',
-            className: 'btn btn-sm',
-            onclick: () => { S.authMode = 'register'; S.screen = 'auth'; render(); },
-          }, 'Create account / Sign in')
-        )
-      )
-    : null;
-
   const views = {
     home: viewOverview,
     buy: viewBuy,
     forecast: viewForecast,
-    water: viewWater,
-    usage: viewUsage,
     settings: viewSettings,
   };
 
@@ -3181,47 +2828,40 @@ function renderShell() {
     'main',
     { className: 'viewport' },
     offlineBar,
-    guestStrip,
     (views[S.tab] || viewOverview)()
-  );
-
-  const mobileNav = el(
-    'nav',
-    { className: 'mobile-nav', 'aria-label': 'Mobile navigation' },
-    navItems.map((item) =>
-      el(
-        'button',
-        {
-          type: 'button',
-          className: S.tab === item.id ? 'on' : '',
-          onclick: () => { S.tab = item.id; render(); },
-        },
-        item.id === 'home' ? 'Overview' : item.id === 'buy' ? 'Buy' : item.id === 'forecast' ? 'Finish' : item.id === 'water' ? 'Water' : item.id === 'usage' ? 'Usage' : 'Settings'
-      )
-    )
   );
 
   return el(
     'div',
     { className: 'shell' },
+    drawerBackdrop,
     sidebar,
-    el('div', { className: 'main-col' }, topbar, mainViewport),
-    mobileNav
+    el('div', { className: 'main-col' }, topbar, mainViewport)
   );
 }
 
 /* ---------- Root Render, PWA Events & Boot ---------- */
 function render() {
   const root = document.getElementById('app');
+  const viewKey = `${S.screen}:${S.tab}`;
+  const tabChanged = render._lastViewKey !== viewKey;
+  render._lastViewKey = viewKey;
   if (S.screen === 'auth') {
     root.replaceChildren(renderAuthScreen());
   } else {
     root.replaceChildren(renderShell());
   }
+  if (tabChanged) window.scrollTo(0, 0);
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeModal();
+  if (e.key === 'Escape') {
+    closeModal();
+    if (S.navOpen) {
+      S.navOpen = false;
+      render();
+    }
+  }
 });
 
 document.getElementById('modal-root').addEventListener('click', (e) => {
