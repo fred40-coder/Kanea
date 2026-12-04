@@ -390,6 +390,7 @@ export const supabaseRepo = {
       return {
         user: mapProfile(profile as SbProfileRow),
         supabaseToken: signInData.session.access_token,
+        supabaseRefreshToken: signInData.session.refresh_token,
       };
     },
 
@@ -435,6 +436,27 @@ export const supabaseRepo = {
       return {
         user: profile,
         supabaseToken: signInData.session.access_token,
+        supabaseRefreshToken: signInData.session.refresh_token,
+      };
+    },
+
+    async refreshSession(
+      refreshToken: string
+    ): Promise<{ user: AppUser; token: string; refreshToken: string } | null> {
+      const anon = createSupabaseAnonClient();
+      const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
+      if (error || !data?.session || !data.user) return null;
+
+      let profile = await this.findById(data.user.id);
+      if (!profile) {
+        profile = await this.verifyAccessToken(data.session.access_token);
+      }
+      if (!profile || profile.isGuest) return null;
+
+      return {
+        user: profile,
+        token: data.session.access_token,
+        refreshToken: data.session.refresh_token,
       };
     },
 

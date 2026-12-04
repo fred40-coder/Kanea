@@ -63,6 +63,13 @@ export const store = {
       return supabaseRepo.users.verifyAccessToken(token);
     },
 
+    async refreshSupabaseSession(
+      refreshToken: string
+    ): Promise<{ user: AppUser; token: string; refreshToken: string } | null> {
+      if (!isSupabaseConfigured()) return null;
+      return supabaseRepo.users.refreshSession(refreshToken);
+    },
+
     async getOrCreateByFirebase(uid: string, email: string | null, name: string): Promise<AppUser> {
       return isSupabaseConfigured()
         ? supabaseRepo.users.getOrCreateByFirebase(uid, email, name)

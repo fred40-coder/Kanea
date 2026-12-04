@@ -100,6 +100,7 @@ export interface SmsAlertRow {
 export interface AuthResult {
   user: AppUser;
   supabaseToken?: string;
+  supabaseRefreshToken?: string;
 }
 
 export function httpError(statusCode: number, message: string): Error & { statusCode: number } {

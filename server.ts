@@ -5,6 +5,7 @@ import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import firebaseConfig from './firebase-applet-config.json';
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
   process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -35,11 +36,42 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.set('trust proxy', 1);
+const firebaseAuthOrigin = `https://${firebaseConfig.authDomain}`;
 app.use(
   helmet({
     frameguard: false,
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     contentSecurityPolicy: {
       directives: {
+        'default-src': ["'self'"],
+        'script-src': [
+          "'self'",
+          'https://apis.google.com',
+          'https://accounts.google.com',
+          'https://www.gstatic.com',
+          'https://www.googleapis.com',
+          firebaseAuthOrigin,
+        ],
+        'connect-src': [
+          "'self'",
+          'https://identitytoolkit.googleapis.com',
+          'https://securetoken.googleapis.com',
+          'https://www.googleapis.com',
+          'https://apis.google.com',
+          'https://accounts.google.com',
+          'https://www.gstatic.com',
+          firebaseAuthOrigin,
+        ],
+        'frame-src': [
+          "'self'",
+          'https://accounts.google.com',
+          firebaseAuthOrigin,
+        ],
+        'img-src': ["'self'", 'data:', 'https:'],
+        'style-src': ["'self'", 'https:', "'unsafe-inline'"],
+        'font-src': ["'self'", 'https:', 'data:'],
         'frame-ancestors': null,
         'upgrade-insecure-requests': null,
       },
@@ -489,10 +521,22 @@ app.post('/api/alerts/test', requireAuth, async (req: AuthRequest, res: Response
 });
 
 app.use('/api', (_req: Request, res: Response) => res.status(404).json({ error: 'Not found' }));
-app.get('/', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'index.html')));
-app.get('/index.html', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'index.html')));
-app.get('/app.js', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'app.js')));
-app.get('/style.css', (_req: Request, res: Response) => res.sendFile(path.join(__dirname, 'style.css')));
+app.get('/', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+app.get('/index.html', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+app.get('/app.js', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'app.js'));
+});
+app.get('/style.css', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'style.css'));
+});
 app.get('/firebase-bridge.js', (_req: Request, res: Response) => {
   res.type('application/javascript');
   res.sendFile(path.join(__dirname, 'pwa', 'firebase-bridge.js'));

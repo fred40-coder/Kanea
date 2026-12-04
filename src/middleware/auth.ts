@@ -26,9 +26,12 @@ export interface AuthRequest extends Request {
 
 const GUEST_COOKIE = 'kanea_guest_sid';
 const USER_COOKIE = 'kanea_user_sid';
+const SB_REFRESH_COOKIE = 'kanea_sb_refresh';
+const SESSION_DAYS = 90;
+const SESSION_MAX_AGE = SESSION_DAYS * 24 * 60 * 60;
 
 function signSessionJwt(id: UserId, typ: 'user' | 'guest'): string {
-  return jwt.sign({ id, typ }, process.env.JWT_SECRET as string, { expiresIn: '30d' });
+  return jwt.sign({ id, typ }, process.env.JWT_SECRET as string, { expiresIn: `${SESSION_DAYS}d` });
 }
 
 function verifySessionJwt(
@@ -80,7 +83,7 @@ function appendCookie(req: Request, res: Response, name: string, value: string, 
 }
 
 function setSessionCookie(req: Request, res: Response, name: string, token: string) {
-  appendCookie(req, res, name, token, 2592000);
+  appendCookie(req, res, name, token, SESSION_MAX_AGE);
 }
 
 function clearSessionCookie(req: Request, res: Response, name: string) {
@@ -111,15 +114,24 @@ async function resolveBearerToken(token: string): Promise<AppUser | null> {
   }
 }
 
-async function resolveUserFromRequest(
-  req: Request
-): Promise<{ user: AppUser | null; viaCookie: boolean; token?: string }> {
+interface ResolvedSession {
+  user: AppUser | null;
+  viaCookie: boolean;
+  token?: string;
+  refreshedAccessToken?: string;
+  refreshedRefreshToken?: string;
+}
+
+async function resolveUserFromRequest(req: Request): Promise<ResolvedSession> {
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
-    if (!token) return { user: null, viaCookie: false };
-    const user = await resolveBearerToken(token);
-    return { user, viaCookie: false, token: user ? token : undefined };
+    if (token) {
+      const user = await resolveBearerToken(token);
+      if (user) {
+        return { user, viaCookie: false, token };
+      }
+    }
   }
 
   const userCookie = parseCookie(req, USER_COOKIE);
@@ -139,6 +151,22 @@ async function resolveUserFromRequest(
     }
   }
 
+  if (store.isSupabase()) {
+    const sbRefresh = parseCookie(req, SB_REFRESH_COOKIE);
+    if (sbRefresh) {
+      const refreshed = await store.users.refreshSupabaseSession(sbRefresh);
+      if (refreshed) {
+        return {
+          user: refreshed.user,
+          viaCookie: true,
+          token: refreshed.token,
+          refreshedAccessToken: refreshed.token,
+          refreshedRefreshToken: refreshed.refreshToken,
+        };
+      }
+    }
+  }
+
   const guestCookie = parseCookie(req, GUEST_COOKIE);
   if (guestCookie) {
     const parsedGuest = verifySessionJwt(guestCookie, 'guest');
@@ -153,6 +181,15 @@ async function resolveUserFromRequest(
   return { user: null, viaCookie: false };
 }
 
+function applyRefreshedCookies(req: Request, res: Response, resolved: ResolvedSession) {
+  if (resolved.refreshedAccessToken) {
+    setSessionCookie(req, res, USER_COOKIE, resolved.refreshedAccessToken);
+  }
+  if (resolved.refreshedRefreshToken) {
+    setSessionCookie(req, res, SB_REFRESH_COOKIE, resolved.refreshedRefreshToken);
+  }
+}
+
 export async function optionalUserId(req: Request): Promise<UserId | null> {
   const { user } = await resolveUserFromRequest(req);
   return user ? user.id : null;
@@ -160,19 +197,21 @@ export async function optionalUserId(req: Request): Promise<UserId | null> {
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization || '';
-  const hasCookie = Boolean(parseCookie(req, USER_COOKIE) || parseCookie(req, GUEST_COOKIE));
+  const hasCookie = Boolean(
+    parseCookie(req, USER_COOKIE) || parseCookie(req, SB_REFRESH_COOKIE) || parseCookie(req, GUEST_COOKIE)
+  );
 
   if (!authHeader.startsWith('Bearer ') && !hasCookie) {
     return res.status(401).json({ error: 'Please sign in' });
   }
 
   try {
-    const { user, viaCookie } = await resolveUserFromRequest(req);
-    if (!user) {
+    const resolved = await resolveUserFromRequest(req);
+    if (!resolved.user) {
       return res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
     }
 
-    if (viaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    if (resolved.viaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
       const origin = req.get('origin');
       const host = req.get('x-forwarded-host') || req.get('host');
       const hasCustomHeader = Boolean(req.get('x-requested-with'));
@@ -189,8 +228,9 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
       }
     }
 
-    req.userId = user.id;
-    req.user = user;
+    applyRefreshedCookies(req, res, resolved);
+    req.userId = resolved.user.id;
+    req.user = resolved.user;
     next();
   } catch (error) {
     console.error('Auth verification error:', error);
@@ -218,14 +258,22 @@ export const authRouter = express.Router();
 
 authRouter.get('/session', async (req: Request, res: Response) => {
   try {
-    const { user, token } = await resolveUserFromRequest(req);
-    if (!user) return res.status(401).json({ error: 'No active session' });
+    const resolved = await resolveUserFromRequest(req);
+    if (!resolved.user) return res.status(401).json({ error: 'No active session' });
 
-    const sessionToken = token || (user.isGuest ? signSessionJwt(user.id, 'guest') : signSessionJwt(user.id, 'user'));
+    const { user, token } = resolved;
+    const sessionToken =
+      token || (user.isGuest ? signSessionJwt(user.id, 'guest') : signSessionJwt(user.id, 'user'));
+
     if (user.isGuest) {
       setSessionCookie(req, res, GUEST_COOKIE, sessionToken);
     } else {
       setSessionCookie(req, res, USER_COOKIE, sessionToken);
+      applyRefreshedCookies(req, res, resolved);
+      const sbRefresh = parseCookie(req, SB_REFRESH_COOKIE);
+      if (sbRefresh && !resolved.refreshedRefreshToken) {
+        setSessionCookie(req, res, SB_REFRESH_COOKIE, sbRefresh);
+      }
     }
 
     res.json({ user: publicUser(user), token: sessionToken });
@@ -268,6 +316,11 @@ authRouter.post('/register', async (req: Request, res: Response) => {
 
     const token = result.supabaseToken || signSessionJwt(result.user.id, 'user');
     setSessionCookie(req, res, USER_COOKIE, token);
+    if (result.supabaseRefreshToken) {
+      setSessionCookie(req, res, SB_REFRESH_COOKIE, result.supabaseRefreshToken);
+    } else {
+      clearSessionCookie(req, res, SB_REFRESH_COOKIE);
+    }
     clearSessionCookie(req, res, GUEST_COOKIE);
 
     res.status(201).json({ token, user: publicUser(result.user) });
@@ -298,6 +351,11 @@ authRouter.post('/login', async (req: Request, res: Response) => {
 
     const token = result.supabaseToken || signSessionJwt(result.user.id, 'user');
     setSessionCookie(req, res, USER_COOKIE, token);
+    if (result.supabaseRefreshToken) {
+      setSessionCookie(req, res, SB_REFRESH_COOKIE, result.supabaseRefreshToken);
+    } else {
+      clearSessionCookie(req, res, SB_REFRESH_COOKIE);
+    }
     clearSessionCookie(req, res, GUEST_COOKIE);
 
     res.json({ token, user: publicUser(result.user) });
@@ -313,6 +371,7 @@ authRouter.post('/guest', async (req: Request, res: Response) => {
     const guest = await store.users.createGuestUser();
     const token = signSessionJwt(guest.id, 'guest');
     clearSessionCookie(req, res, USER_COOKIE);
+    clearSessionCookie(req, res, SB_REFRESH_COOKIE);
     setSessionCookie(req, res, GUEST_COOKIE, token);
     res.status(201).json({ token, user: publicUser(guest) });
   } catch (error: unknown) {
@@ -340,6 +399,7 @@ authRouter.post('/claim-guest', requireAuth, async (req: AuthRequest, res: Respo
 
 authRouter.post('/logout', (req: Request, res: Response) => {
   clearSessionCookie(req, res, USER_COOKIE);
+  clearSessionCookie(req, res, SB_REFRESH_COOKIE);
   clearSessionCookie(req, res, GUEST_COOKIE);
   res.json({ ok: true });
 });

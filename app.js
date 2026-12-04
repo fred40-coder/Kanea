@@ -182,6 +182,34 @@ async function ensureFreshToken() {
   return authToken;
 }
 
+let pendingSessionRefresh = null;
+
+async function refreshSessionTokenSilently() {
+  if (!pendingSessionRefresh) {
+    pendingSessionRefresh = fetch('/api/auth/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'Kanea',
+      },
+    })
+      .then(async (r) => {
+        if (!r.ok) return null;
+        const payload = await r.json().catch(() => null);
+        if (!payload || !payload.token) return null;
+        authToken = payload.token;
+        if (payload.user) S.user = payload.user;
+        return payload.token;
+      })
+      .catch(() => null)
+      .finally(() => {
+        pendingSessionRefresh = null;
+      });
+  }
+  return pendingSessionRefresh;
+}
+
 async function api(path, opt = {}) {
   const token = opt.tokenOverride !== undefined ? opt.tokenOverride : await ensureFreshToken();
   const doFetch = (tok) =>
@@ -207,6 +235,11 @@ async function api(path, opt = {}) {
   ) {
     authToken = await window.KaneaFirebase.getCurrentIdToken(true);
     if (authToken) res = await doFetch(authToken);
+  } else if (res.status === 401 && !opt.skipAuthReset && !path.startsWith('/auth/')) {
+    const refreshedToken = await refreshSessionTokenSilently();
+    if (refreshedToken) {
+      res = await doFetch(refreshedToken);
+    }
   }
 
   if (res.status === 204) return null;
@@ -2403,7 +2436,20 @@ function renderAuthScreen() {
         try {
           await signInWithGoogleFlow(keepGuestData);
         } catch (err) {
-          errEl.textContent = err.message || 'Google Sign-In was cancelled or blocked.';
+          const code = err && err.code ? String(err.code) : '';
+          if (code === 'auth/popup-blocked') {
+            errEl.textContent = 'Sign-in popup was blocked. Allow popups for this site or sign in with email.';
+          } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+            errEl.textContent = 'Google Sign-In was cancelled.';
+          } else if (code === 'auth/unauthorized-domain') {
+            errEl.textContent = 'This domain is not yet authorized in Firebase Authentication settings.';
+          } else if (code === 'auth/operation-not-allowed') {
+            errEl.textContent = 'Google Sign-In is not enabled for this project.';
+          } else if (code === 'auth/internal-error') {
+            errEl.textContent = 'Google Sign-In was interrupted in this window. Open in a full browser tab or sign in with email.';
+          } else {
+            errEl.textContent = (err && err.message) || 'Google Sign-In failed. Please try again.';
+          }
           googleBtn.disabled = false;
         }
       },
